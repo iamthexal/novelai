@@ -16,8 +16,6 @@ import { pathToScope, scopeToPath } from "@/lib/scope";
 const GRID_COLUMNS = 5; // 2–8
 const SHOW_PROMPT_OVERLAY = true;
 const SORT_NEWEST_FIRST = true;
-/** Tiles rendered per page. Pagination only appears once a view exceeds this. */
-const PAGE_SIZE = 100;
 
 const MONTHS = [
   "January",
@@ -242,23 +240,6 @@ function filterItems(
   });
 }
 
-/**
- * Page numbers to show in the pager: always the first, last, and current
- * page with its neighbours; gaps are marked with an "…" ellipsis token.
- */
-function pageWindow(current: number, count: number): (number | "…")[] {
-  if (count <= 7)
-    return Array.from({ length: count }, (_, i) => i + 1);
-  const out: (number | "…")[] = [1];
-  const lo = Math.max(2, current - 1);
-  const hi = Math.min(count - 1, current + 1);
-  if (lo > 2) out.push("…");
-  for (let p = lo; p <= hi; p++) out.push(p);
-  if (hi < count - 1) out.push("…");
-  out.push(count);
-  return out;
-}
-
 /** Round uploader avatar — the profile picture, or initials as a fallback. */
 function Avatar({
   name,
@@ -329,9 +310,6 @@ export default function Archive({
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState("");
   const [favOnly, setFavOnly] = useState(false);
-  const [page, setPage] = useState(1); // 1-indexed; only matters above PAGE_SIZE
-  // Signed URLs, resolved lazily per visible page and keyed by storage path.
-  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Expanded>({});
   const [dragging, setDragging] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
@@ -347,15 +325,10 @@ export default function Archive({
   if (!supabaseRef.current) supabaseRef.current = createClient();
   const supabase = supabaseRef.current;
 
-  // The scrollable grid container — reset to the top when paging.
-  const mainScrollRef = useRef<HTMLDivElement | null>(null);
-
   // Local preview object URLs for optimistic (uploading) tiles.
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
-  // Storage paths already signed or in flight, so we never sign one twice.
-  const signedPathsRef = useRef<Set<string>>(new Set());
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
@@ -386,8 +359,20 @@ export default function Archive({
       profById[p.id] = p;
     });
 
-    // Signed URLs are resolved lazily, one page at a time (see ensureSigned),
-    // so opening the archive doesn't sign thousands of files up front.
+    // Resolve a signed URL for each stored file.
+    const urlByPath: Record<string, string> = {};
+    if (rows.length) {
+      const { data: signed } = await supabase.storage
+        .from("images")
+        .createSignedUrls(
+          rows.map((r) => r.storage_path),
+          SIGNED_URL_TTL,
+        );
+      signed?.forEach((s) => {
+        if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
+      });
+    }
+
     const next: Item[] = rows.map((r) => {
       const p = profById[r.user_id];
       return {
@@ -396,7 +381,7 @@ export default function Archive({
         prompt: r.prompt,
         fav: r.fav,
         name: r.name,
-        url: "",
+        url: urlByPath[r.storage_path] ?? "",
         storagePath: r.storage_path,
         owned: r.user_id === userId,
         uploaderId: r.user_id,
@@ -407,8 +392,7 @@ export default function Archive({
     next.sort((a, b) => b.ts - a.ts);
     setItems(next);
     setReady(true);
-    // The server rows have replaced any optimistic tiles; release the local
-    // previews (the visible page's signed URLs are fetched by ensureSigned).
+    // Every item now has a real signed URL; release the local previews.
     if (pendingUrlsRef.current.length) {
       pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       pendingUrlsRef.current = [];
@@ -420,35 +404,6 @@ export default function Archive({
       setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
     }
   }, [supabase, userId]);
-
-  // Sign the given storage paths (skipping any already signed or in flight)
-  // and merge the results into state. Called with just the visible page's
-  // paths, so the number of signatures scales with the page, not the archive.
-  const ensureSigned = useCallback(
-    async (paths: string[]) => {
-      const missing = paths.filter(
-        (p) => p && !signedPathsRef.current.has(p),
-      );
-      if (!missing.length) return;
-      // Reserve them up front so an overlapping call can't sign them again.
-      missing.forEach((p) => signedPathsRef.current.add(p));
-      const { data, error } = await supabase.storage
-        .from("images")
-        .createSignedUrls(missing, SIGNED_URL_TTL);
-      if (error) {
-        // Let a later pass retry the ones that failed.
-        missing.forEach((p) => signedPathsRef.current.delete(p));
-        return;
-      }
-      const add: Record<string, string> = {};
-      data?.forEach((s) => {
-        if (s.path && s.signedUrl) add[s.path] = s.signedUrl;
-      });
-      if (Object.keys(add).length)
-        setSignedUrls((prev) => ({ ...prev, ...add }));
-    },
-    [supabase],
-  );
 
   const addFiles = useCallback(
     async (files: File[]) => {
@@ -509,34 +464,13 @@ export default function Archive({
       setItems((prev) =>
         [...pendingItems, ...prev].sort((a, b) => b.ts - a.ts),
       );
-      // Jump to where the new tiles land so they're never stranded on another
-      // page of a newest-first view (e.g. importing older, back-dated images).
-      // Navigate to the tightest scope that holds the whole batch — the day if
-      // they share one, else the month, else the year of the newest upload.
-      const first = new Date(pendingItems[0].ts);
+      // Make sure the tree is expanded to where the new tiles land.
       const newest = new Date(Math.max(...pendingItems.map((p) => p.ts)));
-      const sameYear = pendingItems.every(
-        (p) => new Date(p.ts).getFullYear() === first.getFullYear(),
-      );
-      const sameMonth =
-        sameYear &&
-        pendingItems.every((p) => new Date(p.ts).getMonth() === first.getMonth());
-      const sameDay =
-        sameMonth &&
-        pendingItems.every((p) => new Date(p.ts).getDate() === first.getDate());
-      const y = first.getFullYear();
-      const m = first.getMonth();
-      const target = sameDay
-        ? "d|" + y + "-" + m + "-" + first.getDate()
-        : sameMonth
-          ? "m|" + y + "-" + m
-          : "y|" + newest.getFullYear();
       setExpanded((prev) => ({
         ...prev,
         ["y" + newest.getFullYear()]: true,
         ["m" + newest.getFullYear() + "-" + newest.getMonth()]: true,
       }));
-      go(target);
 
       for (const j of jobs) {
         try {
@@ -595,7 +529,7 @@ export default function Archive({
       // Reconcile with the server (swaps previews for signed URLs).
       await loadAll();
     },
-    [supabase, userId, loadAll, go],
+    [supabase, userId, loadAll],
   );
 
   const updateItem = useCallback(
@@ -697,25 +631,6 @@ export default function Archive({
     const all = items;
     const flat = filterItems(all, search, favOnly, scope).slice();
     if (!newestFirst) flat.reverse();
-
-    // Paginate the filtered list so only one page's worth of tiles is ever
-    // rendered — a day view or "all images" with thousands of items would
-    // otherwise build every tile at once. The tree, counts, and lightbox
-    // navigation still work off the full list; only the grid is sliced.
-    const totalFiltered = flat.length;
-    const paginated = totalFiltered > PAGE_SIZE;
-    const pageCount = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
-    const currentPage = Math.min(Math.max(1, page), pageCount);
-    const pageStart = (currentPage - 1) * PAGE_SIZE;
-    const paged = paginated
-      ? flat.slice(pageStart, pageStart + PAGE_SIZE)
-      : flat;
-
-    // Storage paths whose signed URLs the current page needs (pending tiles
-    // still show their local preview, so they're excluded).
-    const visiblePaths = paged
-      .filter((p) => !p.pending)
-      .map((p) => p.storagePath);
 
     // Show per-tile uploader avatars only when the gallery has more than one.
     const multiUploader = new Set(all.map((i) => i.uploaderId)).size > 1;
@@ -822,7 +737,7 @@ export default function Archive({
         }[];
       }
     >();
-    paged.forEach((it) => {
+    flat.forEach((it) => {
       const d = new Date(it.ts);
       const key = d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate();
       if (!gmap.has(key))
@@ -835,7 +750,7 @@ export default function Archive({
         });
       gmap.get(key)!.images.push({
         id: it.id,
-        url: signedUrls[it.storagePath] ?? it.url,
+        url: it.url,
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
@@ -909,7 +824,7 @@ export default function Archive({
       if (it) {
         const d = new Date(it.ts);
         lb = {
-          url: signedUrls[it.storagePath] ?? it.url,
+          url: it.url,
           name: it.name,
           dateLabel:
             MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear(),
@@ -956,17 +871,6 @@ export default function Archive({
       dragging: dragging > 0,
       lightbox: !!lb,
       lb,
-      visibleKey: visiblePaths.join("|"),
-      pager: paginated
-        ? {
-            page: currentPage,
-            pageCount,
-            pages: pageWindow(currentPage, pageCount),
-            rangeStart: pageStart + 1,
-            rangeEnd: Math.min(pageStart + PAGE_SIZE, totalFiltered),
-            total: totalFiltered,
-          }
-        : null,
     };
   }, [
     items,
@@ -977,32 +881,8 @@ export default function Archive({
     dragging,
     lightboxId,
     ready,
-    page,
-    signedUrls,
     go,
   ]);
-
-  // Any change to what's being shown returns to the first page.
-  useEffect(() => {
-    setPage(1);
-  }, [scope, search, favOnly]);
-
-  // Keep the page in range if the filtered count shrinks (e.g. a deletion).
-  useEffect(() => {
-    const pc = view.pager?.pageCount ?? 1;
-    if (page > pc) setPage(pc);
-  }, [view.pager, page]);
-
-  // Sign only what's on screen: the current page's tiles, plus whatever the
-  // lightbox is showing (it can sit on another page after arrow navigation).
-  useEffect(() => {
-    const paths = view.visibleKey ? view.visibleKey.split("|") : [];
-    if (lightboxId) {
-      const it = items.find((i) => i.id === lightboxId);
-      if (it && !it.pending) paths.push(it.storagePath);
-    }
-    ensureSigned(paths);
-  }, [view.visibleKey, lightboxId, items, ensureSigned]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
   useEffect(() => {
@@ -1037,22 +917,17 @@ export default function Archive({
       setAddModal(false);
     }
   };
-  const goToPage = (p: number) => {
-    setPage(p);
-    mainScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-  };
   const lbToggleFav = () => {
     const it = items.find((i) => i.id === lightboxId);
     if (it) updateItem(it.id, { fav: !it.fav });
   };
   const lbDownload = async () => {
     const it = items.find((i) => i.id === lightboxId);
-    const src = it ? signedUrls[it.storagePath] ?? it.url : "";
-    if (!it || !src) return;
+    if (!it || !it.url) return;
     try {
       // Signed URLs are cross-origin, so fetch to a blob to force a real
       // download with the original filename.
-      const res = await fetch(src);
+      const res = await fetch(it.url);
       const blob = await res.blob();
       const obj = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1061,7 +936,7 @@ export default function Archive({
       a.click();
       URL.revokeObjectURL(obj);
     } catch {
-      window.open(src, "_blank");
+      window.open(it.url, "_blank");
     }
   };
   const lbConfirmDelete = async () => {
@@ -1505,7 +1380,6 @@ export default function Archive({
         </header>
 
         <div
-          ref={mainScrollRef}
           style={{
             flex: 1,
             overflowY: "auto",
@@ -1616,24 +1490,20 @@ export default function Archive({
                       aspectRatio: "3 / 4",
                     }}
                   >
-                    {/* Rendered once a signed URL exists; until then the dark
-                        tile stands in (avoids an empty-src request). */}
-                    {img.url && (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img
-                        src={img.url}
-                        alt={img.name}
-                        loading="lazy"
-                        style={{
-                          width: "100%",
-                          height: "100%",
-                          objectFit: "cover",
-                          display: "block",
-                          opacity: img.pending ? 0.55 : 1,
-                          transition: "opacity .3s ease",
-                        }}
-                      />
-                    )}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={img.url}
+                      alt={img.name}
+                      loading="lazy"
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "cover",
+                        display: "block",
+                        opacity: img.pending ? 0.55 : 1,
+                        transition: "opacity .3s ease",
+                      }}
+                    />
                     {img.pending && (
                       <div
                         style={{
@@ -1704,113 +1574,6 @@ export default function Archive({
               </div>
             </section>
           ))}
-
-          {view.pager && (
-            <nav
-              aria-label="Pagination"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexWrap: "wrap",
-                gap: 8,
-                marginTop: 8,
-                paddingTop: 8,
-              }}
-            >
-              <span
-                style={{
-                  fontSize: 11.5,
-                  color: "#5d5a75",
-                  fontFamily: MONO,
-                  marginRight: 6,
-                }}
-              >
-                {view.pager.rangeStart}–{view.pager.rangeEnd} of{" "}
-                {view.pager.total}
-              </span>
-              <button
-                className="nai-btn"
-                onClick={() => goToPage(view.pager!.page - 1)}
-                disabled={view.pager.page <= 1}
-                aria-label="Previous page"
-                style={{
-                  background: "#181824",
-                  border: "1px solid #26263a",
-                  color: view.pager.page <= 1 ? "#4f4c66" : "#cfcbe4",
-                  borderRadius: 8,
-                  padding: "6px 12px",
-                  fontSize: 12.5,
-                  fontFamily: SANS,
-                  cursor: view.pager.page <= 1 ? "default" : "pointer",
-                }}
-              >
-                ‹ Prev
-              </button>
-              {view.pager.pages.map((p, i) =>
-                p === "…" ? (
-                  <span
-                    key={"gap" + i}
-                    style={{
-                      fontSize: 12.5,
-                      color: "#4f4c66",
-                      fontFamily: MONO,
-                      padding: "0 2px",
-                    }}
-                  >
-                    …
-                  </span>
-                ) : (
-                  <button
-                    key={p}
-                    className="nai-btn"
-                    onClick={() => goToPage(p)}
-                    aria-label={"Page " + p}
-                    aria-current={p === view.pager!.page ? "page" : undefined}
-                    style={{
-                      minWidth: 34,
-                      background: p === view.pager!.page ? "#6c5ce7" : "#181824",
-                      border:
-                        "1px solid " +
-                        (p === view.pager!.page ? "#6c5ce7" : "#26263a"),
-                      color: p === view.pager!.page ? "#fff" : "#cfcbe4",
-                      borderRadius: 8,
-                      padding: "6px 10px",
-                      fontSize: 12.5,
-                      fontFamily: MONO,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {p}
-                  </button>
-                ),
-              )}
-              <button
-                className="nai-btn"
-                onClick={() => goToPage(view.pager!.page + 1)}
-                disabled={view.pager.page >= view.pager.pageCount}
-                aria-label="Next page"
-                style={{
-                  background: "#181824",
-                  border: "1px solid #26263a",
-                  color:
-                    view.pager.page >= view.pager.pageCount
-                      ? "#4f4c66"
-                      : "#cfcbe4",
-                  borderRadius: 8,
-                  padding: "6px 12px",
-                  fontSize: 12.5,
-                  fontFamily: SANS,
-                  cursor:
-                    view.pager.page >= view.pager.pageCount
-                      ? "default"
-                      : "pointer",
-                }}
-              >
-                Next ›
-              </button>
-            </nav>
-          )}
         </div>
       </main>
 
@@ -1994,22 +1757,18 @@ export default function Archive({
               minWidth: 0,
             }}
           >
-            {view.lb.url ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={view.lb.url}
-                alt={view.lb.name}
-                onClick={(e) => e.stopPropagation()}
-                style={{
-                  maxWidth: "100%",
-                  maxHeight: "100%",
-                  borderRadius: 10,
-                  boxShadow: "0 12px 60px rgba(0,0,0,.6)",
-                }}
-              />
-            ) : (
-              <span className="nai-spinner" aria-label="Loading" />
-            )}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={view.lb.url}
+              alt={view.lb.name}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                maxWidth: "100%",
+                maxHeight: "100%",
+                borderRadius: 10,
+                boxShadow: "0 12px 60px rgba(0,0,0,.6)",
+              }}
+            />
           </div>
           <div
             onClick={(e) => e.stopPropagation()}
