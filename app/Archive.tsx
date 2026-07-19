@@ -509,13 +509,34 @@ export default function Archive({
       setItems((prev) =>
         [...pendingItems, ...prev].sort((a, b) => b.ts - a.ts),
       );
-      // Make sure the tree is expanded to where the new tiles land.
+      // Jump to where the new tiles land so they're never stranded on another
+      // page of a newest-first view (e.g. importing older, back-dated images).
+      // Navigate to the tightest scope that holds the whole batch — the day if
+      // they share one, else the month, else the year of the newest upload.
+      const first = new Date(pendingItems[0].ts);
       const newest = new Date(Math.max(...pendingItems.map((p) => p.ts)));
+      const sameYear = pendingItems.every(
+        (p) => new Date(p.ts).getFullYear() === first.getFullYear(),
+      );
+      const sameMonth =
+        sameYear &&
+        pendingItems.every((p) => new Date(p.ts).getMonth() === first.getMonth());
+      const sameDay =
+        sameMonth &&
+        pendingItems.every((p) => new Date(p.ts).getDate() === first.getDate());
+      const y = first.getFullYear();
+      const m = first.getMonth();
+      const target = sameDay
+        ? "d|" + y + "-" + m + "-" + first.getDate()
+        : sameMonth
+          ? "m|" + y + "-" + m
+          : "y|" + newest.getFullYear();
       setExpanded((prev) => ({
         ...prev,
         ["y" + newest.getFullYear()]: true,
         ["m" + newest.getFullYear() + "-" + newest.getMonth()]: true,
       }));
+      go(target);
 
       for (const j of jobs) {
         try {
@@ -574,7 +595,7 @@ export default function Archive({
       // Reconcile with the server (swaps previews for signed URLs).
       await loadAll();
     },
-    [supabase, userId, loadAll],
+    [supabase, userId, loadAll, go],
   );
 
   const updateItem = useCallback(
