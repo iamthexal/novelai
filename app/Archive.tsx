@@ -330,6 +330,8 @@ export default function Archive({
   const [search, setSearch] = useState("");
   const [favOnly, setFavOnly] = useState(false);
   const [page, setPage] = useState(1); // 1-indexed; only matters above PAGE_SIZE
+  // Signed URLs, resolved lazily per visible page and keyed by storage path.
+  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Expanded>({});
   const [dragging, setDragging] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
@@ -352,6 +354,8 @@ export default function Archive({
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
+  // Storage paths already signed or in flight, so we never sign one twice.
+  const signedPathsRef = useRef<Set<string>>(new Set());
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
@@ -382,20 +386,8 @@ export default function Archive({
       profById[p.id] = p;
     });
 
-    // Resolve a signed URL for each stored file.
-    const urlByPath: Record<string, string> = {};
-    if (rows.length) {
-      const { data: signed } = await supabase.storage
-        .from("images")
-        .createSignedUrls(
-          rows.map((r) => r.storage_path),
-          SIGNED_URL_TTL,
-        );
-      signed?.forEach((s) => {
-        if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
-      });
-    }
-
+    // Signed URLs are resolved lazily, one page at a time (see ensureSigned),
+    // so opening the archive doesn't sign thousands of files up front.
     const next: Item[] = rows.map((r) => {
       const p = profById[r.user_id];
       return {
@@ -404,7 +396,7 @@ export default function Archive({
         prompt: r.prompt,
         fav: r.fav,
         name: r.name,
-        url: urlByPath[r.storage_path] ?? "",
+        url: "",
         storagePath: r.storage_path,
         owned: r.user_id === userId,
         uploaderId: r.user_id,
@@ -415,7 +407,8 @@ export default function Archive({
     next.sort((a, b) => b.ts - a.ts);
     setItems(next);
     setReady(true);
-    // Every item now has a real signed URL; release the local previews.
+    // The server rows have replaced any optimistic tiles; release the local
+    // previews (the visible page's signed URLs are fetched by ensureSigned).
     if (pendingUrlsRef.current.length) {
       pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       pendingUrlsRef.current = [];
@@ -427,6 +420,35 @@ export default function Archive({
       setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
     }
   }, [supabase, userId]);
+
+  // Sign the given storage paths (skipping any already signed or in flight)
+  // and merge the results into state. Called with just the visible page's
+  // paths, so the number of signatures scales with the page, not the archive.
+  const ensureSigned = useCallback(
+    async (paths: string[]) => {
+      const missing = paths.filter(
+        (p) => p && !signedPathsRef.current.has(p),
+      );
+      if (!missing.length) return;
+      // Reserve them up front so an overlapping call can't sign them again.
+      missing.forEach((p) => signedPathsRef.current.add(p));
+      const { data, error } = await supabase.storage
+        .from("images")
+        .createSignedUrls(missing, SIGNED_URL_TTL);
+      if (error) {
+        // Let a later pass retry the ones that failed.
+        missing.forEach((p) => signedPathsRef.current.delete(p));
+        return;
+      }
+      const add: Record<string, string> = {};
+      data?.forEach((s) => {
+        if (s.path && s.signedUrl) add[s.path] = s.signedUrl;
+      });
+      if (Object.keys(add).length)
+        setSignedUrls((prev) => ({ ...prev, ...add }));
+    },
+    [supabase],
+  );
 
   const addFiles = useCallback(
     async (files: File[]) => {
@@ -668,6 +690,12 @@ export default function Archive({
       ? flat.slice(pageStart, pageStart + PAGE_SIZE)
       : flat;
 
+    // Storage paths whose signed URLs the current page needs (pending tiles
+    // still show their local preview, so they're excluded).
+    const visiblePaths = paged
+      .filter((p) => !p.pending)
+      .map((p) => p.storagePath);
+
     // Show per-tile uploader avatars only when the gallery has more than one.
     const multiUploader = new Set(all.map((i) => i.uploaderId)).size > 1;
 
@@ -786,7 +814,7 @@ export default function Archive({
         });
       gmap.get(key)!.images.push({
         id: it.id,
-        url: it.url,
+        url: signedUrls[it.storagePath] ?? it.url,
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
@@ -860,7 +888,7 @@ export default function Archive({
       if (it) {
         const d = new Date(it.ts);
         lb = {
-          url: it.url,
+          url: signedUrls[it.storagePath] ?? it.url,
           name: it.name,
           dateLabel:
             MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear(),
@@ -907,6 +935,7 @@ export default function Archive({
       dragging: dragging > 0,
       lightbox: !!lb,
       lb,
+      visibleKey: visiblePaths.join("|"),
       pager: paginated
         ? {
             page: currentPage,
@@ -928,6 +957,7 @@ export default function Archive({
     lightboxId,
     ready,
     page,
+    signedUrls,
     go,
   ]);
 
@@ -941,6 +971,17 @@ export default function Archive({
     const pc = view.pager?.pageCount ?? 1;
     if (page > pc) setPage(pc);
   }, [view.pager, page]);
+
+  // Sign only what's on screen: the current page's tiles, plus whatever the
+  // lightbox is showing (it can sit on another page after arrow navigation).
+  useEffect(() => {
+    const paths = view.visibleKey ? view.visibleKey.split("|") : [];
+    if (lightboxId) {
+      const it = items.find((i) => i.id === lightboxId);
+      if (it && !it.pending) paths.push(it.storagePath);
+    }
+    ensureSigned(paths);
+  }, [view.visibleKey, lightboxId, items, ensureSigned]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
   useEffect(() => {
@@ -985,11 +1026,12 @@ export default function Archive({
   };
   const lbDownload = async () => {
     const it = items.find((i) => i.id === lightboxId);
-    if (!it || !it.url) return;
+    const src = it ? signedUrls[it.storagePath] ?? it.url : "";
+    if (!it || !src) return;
     try {
       // Signed URLs are cross-origin, so fetch to a blob to force a real
       // download with the original filename.
-      const res = await fetch(it.url);
+      const res = await fetch(src);
       const blob = await res.blob();
       const obj = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -998,7 +1040,7 @@ export default function Archive({
       a.click();
       URL.revokeObjectURL(obj);
     } catch {
-      window.open(it.url, "_blank");
+      window.open(src, "_blank");
     }
   };
   const lbConfirmDelete = async () => {
@@ -1553,20 +1595,24 @@ export default function Archive({
                       aspectRatio: "3 / 4",
                     }}
                   >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={img.url}
-                      alt={img.name}
-                      loading="lazy"
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        objectFit: "cover",
-                        display: "block",
-                        opacity: img.pending ? 0.55 : 1,
-                        transition: "opacity .3s ease",
-                      }}
-                    />
+                    {/* Rendered once a signed URL exists; until then the dark
+                        tile stands in (avoids an empty-src request). */}
+                    {img.url && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={img.url}
+                        alt={img.name}
+                        loading="lazy"
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                          display: "block",
+                          opacity: img.pending ? 0.55 : 1,
+                          transition: "opacity .3s ease",
+                        }}
+                      />
+                    )}
                     {img.pending && (
                       <div
                         style={{
@@ -1927,18 +1973,22 @@ export default function Archive({
               minWidth: 0,
             }}
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={view.lb.url}
-              alt={view.lb.name}
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                maxWidth: "100%",
-                maxHeight: "100%",
-                borderRadius: 10,
-                boxShadow: "0 12px 60px rgba(0,0,0,.6)",
-              }}
-            />
+            {view.lb.url ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={view.lb.url}
+                alt={view.lb.name}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  maxWidth: "100%",
+                  maxHeight: "100%",
+                  borderRadius: 10,
+                  boxShadow: "0 12px 60px rgba(0,0,0,.6)",
+                }}
+              />
+            ) : (
+              <span className="nai-spinner" aria-label="Loading" />
+            )}
           </div>
           <div
             onClick={(e) => e.stopPropagation()}
