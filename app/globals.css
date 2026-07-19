@@ -1,0 +1,240 @@
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  color: #e9e7f2;
+  font-family: var(--font-sans), "IBM Plex Sans", sans-serif;
+  height: 100%;
+}
+
+/* Ambient background: soft purple glows + a faint film grain, fixed to the
+   viewport so it stays put while content scrolls. App surfaces sit on top as
+   translucent glass, letting this show through. */
+body {
+  background-color: #0a0a11;
+  background-image:
+    url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='140'%20height='140'%3E%3Cfilter%20id='n'%3E%3CfeTurbulence%20type='fractalNoise'%20baseFrequency='0.85'%20numOctaves='2'%20stitchTiles='stitch'/%3E%3CfeColorMatrix%20type='saturate'%20values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA%20type='linear'%20slope='0.05'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect%20width='100%25'%20height='100%25'%20filter='url(%23n)'/%3E%3C/svg%3E"),
+    radial-gradient(
+      1000px 720px at 6% -12%,
+      rgba(108, 92, 231, 0.22),
+      transparent 60%
+    ),
+    radial-gradient(
+      900px 700px at 102% -6%,
+      rgba(157, 122, 255, 0.13),
+      transparent 55%
+    ),
+    radial-gradient(
+      1100px 820px at 50% 116%,
+      rgba(66, 52, 124, 0.2),
+      transparent 62%
+    );
+  background-attachment: fixed;
+  background-repeat: repeat, no-repeat, no-repeat, no-repeat;
+  background-size: 140px 140px, auto, auto, auto;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+a {
+  color: #b3a1ff;
+  text-decoration: none;
+}
+a:hover {
+  color: #cdc0ff;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #26263a;
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #34344c;
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes pulseGlow {
+  0%,
+  100% {
+    opacity: 0.6;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes overlayIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-9px);
+  }
+}
+@keyframes glowBreathe {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+/* Uploading spinner shown on optimistic image tiles */
+.nai-spinner {
+  display: inline-block;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(179, 161, 255, 0.25);
+  border-top-color: #b3a1ff;
+  animation: spin 0.7s linear infinite;
+}
+/* Small inline spinner (buttons) */
+.nai-spinner-sm {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  animation: spin 0.7s linear infinite;
+}
+.nai-dropzone:hover {
+  border-color: #6c5ce7;
+  background: #16161f;
+}
+
+input::placeholder {
+  color: #5d5a75;
+}
+
+/* Interaction states + motion polish */
+.nai-search {
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    background 0.16s ease;
+}
+.nai-search:focus {
+  border-color: #6c5ce7;
+  box-shadow: 0 0 0 3px rgba(108, 92, 231, 0.16);
+}
+.nai-btn {
+  transition:
+    background 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+.nai-btn:hover {
+  background: #1e1e2e;
+}
+.nai-row {
+  transition:
+    background 0.13s ease,
+    color 0.13s ease;
+}
+.nai-row:hover {
+  background: #181824;
+}
+.nai-add {
+  box-shadow: 0 6px 22px rgba(108, 92, 231, 0.36);
+  transition:
+    background 0.15s ease,
+    box-shadow 0.2s ease,
+    transform 0.12s ease;
+}
+.nai-add:hover {
+  background: #7d6ef0;
+  box-shadow: 0 10px 30px rgba(108, 92, 231, 0.52);
+}
+.nai-add:active {
+  transform: translateY(1px);
+}
+.nai-fig {
+  transition:
+    transform 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.nai-fig:hover {
+  border-color: #4a4a6e;
+  transform: translateY(-3px);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+}
+.nai-h2 {
+  transition: color 0.15s ease;
+}
+.nai-h2:hover {
+  color: #b3a1ff;
+}
+.nai-del {
+  transition: background 0.14s ease;
+}
+.nai-del:hover {
+  background: #2a1620;
+}
+.nai-crumb {
+  transition: color 0.13s ease;
+}
+.nai-crumb:hover {
+  color: #cdc0ff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
