@@ -11,6 +11,17 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { pathToScope, scopeToPath } from "@/lib/scope";
+import {
+  refKey,
+  removeFiles,
+  resolveUrls,
+  rollbackUpload,
+  uploadImage,
+  UPLOAD_PROVIDER,
+  type FileRef,
+  type ProviderId,
+} from "@/lib/storage";
+import { makeThumbnail } from "@/lib/thumbnail";
 
 /* ---------- Design-time configuration (was DC editor props) ---------- */
 const GRID_COLUMNS = 5; // 2–8
@@ -36,8 +47,6 @@ const SERIF = "var(--font-serif), serif";
 const SANS = "var(--font-sans), sans-serif";
 const MONO = "var(--font-mono), monospace";
 
-/** How long signed image URLs stay valid (seconds). */
-const SIGNED_URL_TTL = 60 * 60 * 6;
 /**
  * Rows PostgREST will return in one response (Supabase's db-max-rows default).
  * Asking for more silently truncates, so loadAll pages through with .range().
@@ -56,8 +65,11 @@ type Item = {
   prompt: string;
   fav: boolean;
   name: string;
-  url: string;
+  url: string; // full-resolution image (lightbox, download)
+  thumbUrl: string; // small image for grid tiles; falls back to `url`
   storagePath: string;
+  thumbPath: string | null;
+  provider: ProviderId; // which backend holds this image's files
   owned: boolean; // uploaded by the current user (can edit/delete)
   uploaderId: string;
   uploader: string; // display name / email
@@ -70,6 +82,8 @@ type ImageRow = {
   id: string;
   user_id: string;
   storage_path: string;
+  thumb_path: string | null;
+  storage_provider: ProviderId;
   name: string;
   prompt: string;
   fav: boolean;
@@ -357,7 +371,9 @@ export default function Archive({
     for (let from = 0; ; from += ROWS_PER_REQUEST) {
       const { data, error } = await supabase
         .from("images")
-        .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
+        .select(
+          "id, user_id, storage_path, thumb_path, storage_provider, name, prompt, fav, taken_at, sha256",
+        )
         .order("taken_at", { ascending: false })
         .order("id", { ascending: false }) // stable tiebreak so pages don't overlap
         .range(from, from + ROWS_PER_REQUEST - 1);
@@ -387,32 +403,37 @@ export default function Archive({
       profById[p.id] = p;
     });
 
-    // Resolve a signed URL for each stored file.
-    // Signed in batches for the same reason the rows are: one request carrying
-    // thousands of paths is the case that breaks first as the archive grows.
-    const urlByPath: Record<string, string> = {};
-    for (let i = 0; i < rows.length; i += ROWS_PER_REQUEST) {
-      const { data: signed } = await supabase.storage
-        .from("images")
-        .createSignedUrls(
-          rows.slice(i, i + ROWS_PER_REQUEST).map((r) => r.storage_path),
-          SIGNED_URL_TTL,
-        );
-      signed?.forEach((s) => {
-        if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
-      });
-    }
+    // Resolve every file (full image + thumbnail) to a displayable URL. The
+    // storage layer groups by provider, so a mixed Supabase/Blob archive
+    // resolves in one pass.
+    const refs: FileRef[] = [];
+    rows.forEach((r) => {
+      const provider = r.storage_provider ?? "supabase";
+      refs.push({ provider, locator: r.storage_path });
+      if (r.thumb_path) refs.push({ provider, locator: r.thumb_path });
+    });
+    const urlByRef = await resolveUrls(supabase, refs);
 
     const next: Item[] = rows.map((r) => {
       const p = profById[r.user_id];
+      const provider = r.storage_provider ?? "supabase";
+      const url = urlByRef[refKey({ provider, locator: r.storage_path })] ?? "";
+      // Images uploaded before thumbnails existed have no thumb_path; the grid
+      // falls back to the full image for those.
+      const thumbUrl = r.thumb_path
+        ? (urlByRef[refKey({ provider, locator: r.thumb_path })] ?? url)
+        : url;
       return {
         id: r.id,
         ts: Date.parse(r.taken_at),
         prompt: r.prompt,
         fav: r.fav,
         name: r.name,
-        url: urlByPath[r.storage_path] ?? "",
+        url,
+        thumbUrl,
         storagePath: r.storage_path,
+        thumbPath: r.thumb_path,
+        provider,
         owned: r.user_id === userId,
         uploaderId: r.user_id,
         uploader: p?.display_name || p?.email || "Unknown",
@@ -448,7 +469,7 @@ export default function Archive({
         file: File;
         id: string;
         url: string;
-        path: string;
+        ext: string;
         hash: string | null;
       }[] = [];
       for (const f of files) {
@@ -465,7 +486,7 @@ export default function Archive({
         const url = URL.createObjectURL(f);
         pendingUrlsRef.current.push(url);
         const ext = (f.name.split(".").pop() || "png").toLowerCase();
-        jobs.push({ file: f, id, url, path: `${userId}/${id}.${ext}`, hash });
+        jobs.push({ file: f, id, url, ext, hash });
       }
 
       if (dupes) {
@@ -485,7 +506,10 @@ export default function Archive({
         fav: false,
         name: j.file.name,
         url: j.url,
-        storagePath: j.path,
+        thumbUrl: j.url, // local preview doubles as the tile until reconciled
+        storagePath: "",
+        thumbPath: null,
+        provider: UPLOAD_PROVIDER,
         owned: true,
         uploaderId: userId,
         uploader: "You",
@@ -507,26 +531,38 @@ export default function Archive({
       for (const j of jobs) {
         try {
           const prompt = await parsePngPrompt(j.file);
+          // Built before upload so both files go up together; a null thumb just
+          // means the grid uses the full image for this one.
+          const thumb = await makeThumbnail(j.file);
 
-          const up = await supabase.storage
-            .from("images")
-            .upload(j.path, j.file, {
-              contentType: j.file.type || "image/png",
-              upsert: false,
-            });
-          if (up.error) throw up.error;
+          const stored = await uploadImage(supabase, {
+            userId,
+            id: j.id,
+            file: j.file,
+            thumb,
+            ext: j.ext,
+          });
 
           const ins = await supabase.from("images").insert({
             id: j.id,
-            storage_path: j.path,
+            storage_path: stored.locator,
+            thumb_path: stored.thumbLocator,
+            storage_provider: stored.provider,
             name: j.file.name,
             prompt: prompt || "",
             sha256: j.hash,
             taken_at: new Date(j.file.lastModified || Date.now()).toISOString(),
           });
           if (ins.error) {
-            // Roll back the orphaned upload if the row insert failed.
-            await supabase.storage.from("images").remove([j.path]);
+            // Roll back the orphaned upload if the row insert failed. The row
+            // never existed, so clean the files up by locator directly rather
+            // than through removeFiles (which looks blobs up by row id).
+            await rollbackUpload(
+              supabase,
+              stored.provider,
+              stored.locator,
+              stored.thumbLocator,
+            );
             // 23505 = unique violation: a duplicate slipped through a race.
             if ((ins.error as { code?: string }).code === "23505") {
               setItems((prev) => prev.filter((it) => it.id !== j.id));
@@ -593,9 +629,15 @@ export default function Archive({
 
       for (let i = 0; i < targets.length; i += DELETE_CHUNK) {
         const batch = targets.slice(i, i + DELETE_CHUNK);
-        await supabase.storage
-          .from("images")
-          .remove(batch.map((t) => t.storagePath));
+        // Files first, grouped by whichever provider holds each one.
+        await removeFiles(
+          supabase,
+          batch.map((t) => ({
+            provider: t.provider,
+            locator: t.storagePath,
+            thumbLocator: t.thumbPath,
+          })),
+        );
         const { error } = await supabase
           .from("images")
           .delete()
@@ -834,7 +876,9 @@ export default function Archive({
         });
       gmap.get(key)!.images.push({
         id: it.id,
-        url: it.url,
+        // Tiles paint at ~200px wide — the full-resolution PNG here was the
+        // bulk of the egress bill. The lightbox still loads `it.url`.
+        url: it.thumbUrl || it.url,
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
