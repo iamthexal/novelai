@@ -43,6 +43,11 @@ const SIGNED_URL_TTL = 60 * 60 * 6;
  * Asking for more silently truncates, so loadAll pages through with .range().
  */
 const ROWS_PER_REQUEST = 1000;
+/**
+ * Ids/paths per delete request. Kept small because `.in()` ids travel in the
+ * query string, and a bulk selection can be thousands of images.
+ */
+const DELETE_CHUNK = 100;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -57,6 +62,7 @@ type Item = {
   uploaderId: string;
   uploader: string; // display name / email
   uploaderAvatar: string | null;
+  sha256: string | null; // content hash, so deletes can free it for re-upload
   pending?: boolean; // shown optimistically while uploading
 };
 
@@ -324,6 +330,13 @@ export default function Archive({
   const [addModal, setAddModal] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // Multi-select: pick tiles in the grid, then delete them in one go.
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkConfirm, setBulkConfirm] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  // Anchor tile for shift-click range selection.
+  const anchorRef = useRef<string | null>(null);
 
   // One Supabase client for the component's lifetime.
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -404,6 +417,7 @@ export default function Archive({
         uploaderId: r.user_id,
         uploader: p?.display_name || p?.email || "Unknown",
         uploaderAvatar: p?.avatar_url ?? null,
+        sha256: r.sha256,
       };
     });
     next.sort((a, b) => b.ts - a.ts);
@@ -476,6 +490,7 @@ export default function Archive({
         uploaderId: userId,
         uploader: "You",
         uploaderAvatar: null,
+        sha256: j.hash,
         pending: true,
       }));
       setItems((prev) =>
@@ -564,23 +579,46 @@ export default function Archive({
     [supabase, loadAll],
   );
 
-  // Deletes the file + row and, on success, removes it from view. Returns
+  // Deletes the files + rows and, on success, removes them from view. Returns
   // whether it succeeded so the caller can drive the confirm/animation UI.
-  const deleteItem = useCallback(
-    async (id: string): Promise<boolean> => {
-      const it = items.find((i) => i.id === id);
-      if (it) {
-        await supabase.storage.from("images").remove([it.storagePath]);
+  // Only owned, fully-uploaded images are touched — the rest are ignored
+  // rather than sent to a delete the database would reject anyway.
+  const deleteItems = useCallback(
+    async (ids: string[]): Promise<boolean> => {
+      const wanted = new Set(ids);
+      const targets = items.filter(
+        (i) => wanted.has(i.id) && i.owned && !i.pending,
+      );
+      if (!targets.length) return false;
+
+      for (let i = 0; i < targets.length; i += DELETE_CHUNK) {
+        const batch = targets.slice(i, i + DELETE_CHUNK);
+        await supabase.storage
+          .from("images")
+          .remove(batch.map((t) => t.storagePath));
+        const { error } = await supabase
+          .from("images")
+          .delete()
+          .in(
+            "id",
+            batch.map((t) => t.id),
+          );
+        if (error) {
+          setError(error.message);
+          // Earlier batches are already gone; resync so the view matches.
+          loadAll();
+          return false;
+        }
+        // Free the hashes so the same files can be uploaded again.
+        batch.forEach((t) => {
+          if (t.sha256) hashesRef.current.delete(t.sha256);
+        });
+        const gone = new Set(batch.map((t) => t.id));
+        setItems((prev) => prev.filter((i) => !gone.has(i.id)));
       }
-      const { error } = await supabase.from("images").delete().eq("id", id);
-      if (error) {
-        setError(error.message);
-        return false;
-      }
-      setItems((prev) => prev.filter((i) => i.id !== id));
       return true;
     },
-    [supabase, items],
+    [supabase, items, loadAll],
   );
 
   /* ---------- Mount: load images, wire drag & drop ---------- */
@@ -640,6 +678,34 @@ export default function Archive({
     setConfirmDelete(false);
     setDeleting(false);
   }, [lightboxId]);
+
+  /* ---------- Multi-select ---------- */
+  const exitSelect = useCallback(() => {
+    setSelectMode(false);
+    setSelected(new Set());
+    setBulkConfirm(false);
+    anchorRef.current = null;
+  }, []);
+
+  // Esc leaves selection mode (the lightbox has its own Esc handler and is
+  // never open at the same time).
+  useEffect(() => {
+    if (!selectMode || lightboxId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") exitSelect();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectMode, lightboxId, exitSelect]);
+
+  // Changing what's on screen drops the selection: keeping tiles selected
+  // after they scroll out of the filter would delete images the user can no
+  // longer see.
+  useEffect(() => {
+    setSelected(new Set());
+    setBulkConfirm(false);
+    anchorRef.current = null;
+  }, [scope, search, favOnly]);
 
   /* ---------- Derived view model (ported from renderVals) ---------- */
   const view = useMemo(() => {
@@ -747,6 +813,7 @@ export default function Archive({
           name: string;
           promptShort: string;
           pending: boolean;
+          selectable: boolean;
           uploader: string;
           uploaderAvatar: string | null;
           showAvatar: boolean;
@@ -772,6 +839,7 @@ export default function Archive({
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
         pending: !!it.pending,
+        selectable: it.owned && !it.pending,
         uploader: it.uploader,
         uploaderAvatar: it.uploaderAvatar,
         showAvatar: multiUploader && !it.pending,
@@ -874,6 +942,9 @@ export default function Archive({
       favColor: favOnly ? "#ffd166" : "#8b88a0",
       tree,
       groups,
+      // Visible tiles the user is allowed to delete, in display order — drives
+      // "Select all" and shift-click ranges.
+      selectableIds: flat.filter((i) => i.owned && !i.pending).map((i) => i.id),
       gridCols: cols,
       showPrompts: SHOW_PROMPT_OVERLAY,
       scopeTitle,
@@ -959,7 +1030,7 @@ export default function Archive({
   const lbConfirmDelete = async () => {
     if (!lightboxId) return;
     setDeleting(true);
-    const ok = await deleteItem(lightboxId);
+    const ok = await deleteItems([lightboxId]);
     if (ok) {
       setLightboxId(null);
     } else {
@@ -967,6 +1038,49 @@ export default function Archive({
       setConfirmDelete(false);
     }
   };
+
+  // Toggle one tile, or — with Shift — every selectable tile between the last
+  // clicked one and this one.
+  const toggleSelect = (id: string, extend: boolean) => {
+    setBulkConfirm(false);
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const ids = view.selectableIds;
+      const anchor = anchorRef.current;
+      if (extend && anchor && anchor !== id) {
+        const a = ids.indexOf(anchor);
+        const b = ids.indexOf(id);
+        if (a !== -1 && b !== -1) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          // Shift always adds, matching how file managers behave.
+          for (let i = lo; i <= hi; i++) next.add(ids[i]);
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    anchorRef.current = id;
+  };
+
+  const selectAll = () => {
+    setBulkConfirm(false);
+    setSelected(new Set(view.selectableIds));
+  };
+
+  const bulkDelete = async () => {
+    setBulkDeleting(true);
+    const ok = await deleteItems(Array.from(selected));
+    setBulkDeleting(false);
+    if (ok) exitSelect();
+    else setBulkConfirm(false);
+  };
+
+  // Everything selectable on screen is already picked (0 of 0 doesn't count).
+  const allPicked =
+    view.selectableIds.length > 0 &&
+    selected.size === view.selectableIds.length;
 
   /* ---------- Styles ---------- */
   const S = {
@@ -1374,6 +1488,24 @@ export default function Archive({
               {error}
             </div>
           )}
+          {view.selectableIds.length > 0 && (
+            <button
+              className="nai-btn"
+              onClick={() => (selectMode ? exitSelect() : setSelectMode(true))}
+              style={{
+                background: selectMode ? "#1e1a33" : "#181824",
+                border: "1px solid " + (selectMode ? "#3d3566" : "#26263a"),
+                color: selectMode ? "#b3a1ff" : "#cfcbe4",
+                borderRadius: 9,
+                padding: "10px 16px",
+                fontSize: 13.5,
+                fontFamily: SANS,
+                cursor: "pointer",
+              }}
+            >
+              {selectMode ? "Done" : "Select"}
+            </button>
+          )}
           <button
             className="nai-add"
             onClick={() => setAddModal(true)}
@@ -1491,20 +1623,39 @@ export default function Archive({
                   gap: 14,
                 }}
               >
-                {grp.images.map((img) => (
+                {grp.images.map((img) => {
+                  const picked = selected.has(img.id);
+                  // In select mode a tile that isn't ours is inert: it can't be
+                  // deleted, so it can't be picked either.
+                  const inert = selectMode && !img.selectable;
+                  return (
                   <figure
                     key={img.id}
-                    className={img.pending ? undefined : "nai-fig"}
-                    onClick={img.pending ? undefined : img.onOpen}
+                    className={img.pending || inert ? undefined : "nai-fig"}
+                    onClick={
+                      img.pending || inert
+                        ? undefined
+                        : (e) =>
+                            selectMode
+                              ? toggleSelect(img.id, e.shiftKey)
+                              : img.onOpen()
+                    }
                     style={{
                       margin: 0,
                       position: "relative",
                       borderRadius: 12,
                       overflow: "hidden",
                       background: "#16161f",
-                      border: "1px solid #1f1f2e",
-                      cursor: img.pending ? "default" : "pointer",
+                      border:
+                        "1px solid " + (picked ? "#6c5ce7" : "#1f1f2e"),
+                      boxShadow: picked
+                        ? "0 0 0 2px rgba(108,92,231,.55)"
+                        : undefined,
+                      cursor: img.pending || inert ? "default" : "pointer",
+                      opacity: inert ? 0.4 : 1,
                       aspectRatio: "3 / 4",
+                      transition: "border-color .14s ease, box-shadow .14s ease",
+                      userSelect: selectMode ? "none" : undefined,
                     }}
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1552,12 +1703,41 @@ export default function Archive({
                         />
                       </div>
                     )}
+                    {selectMode && img.selectable && (
+                      <span
+                        aria-hidden
+                        style={{
+                          position: "absolute",
+                          top: 8,
+                          right: 8,
+                          width: 20,
+                          height: 20,
+                          borderRadius: "50%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: 12,
+                          lineHeight: 1,
+                          color: "#fff",
+                          background: picked
+                            ? "#6c5ce7"
+                            : "rgba(13,13,21,.6)",
+                          border:
+                            "1.5px solid " +
+                            (picked ? "#6c5ce7" : "rgba(255,255,255,.55)"),
+                          boxShadow: "0 1px 4px rgba(0,0,0,.5)",
+                          transition: "background .14s ease",
+                        }}
+                      >
+                        {picked ? "✓" : ""}
+                      </span>
+                    )}
                     {img.fav && !img.pending && (
                       <span
                         style={{
                           position: "absolute",
                           top: 8,
-                          right: 8,
+                          right: selectMode && img.selectable ? 34 : 8,
                           color: "#ffd166",
                           fontSize: 15,
                           textShadow: "0 1px 4px rgba(0,0,0,.7)",
@@ -1587,12 +1767,155 @@ export default function Archive({
                       </figcaption>
                     )}
                   </figure>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ))}
         </div>
       </main>
+
+      {/* Selection action bar */}
+      {selectMode && (
+        <div
+          style={{
+            position: "fixed",
+            left: "50%",
+            bottom: 26,
+            transform: "translateX(-50%)",
+            zIndex: 55,
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            background: "rgba(17, 17, 25, .94)",
+            border: "1px solid #26263a",
+            borderRadius: 12,
+            padding: "10px 14px",
+            boxShadow: "0 14px 40px rgba(0,0,0,.55)",
+            backdropFilter: "blur(10px)",
+            animation: "modalIn .2s cubic-bezier(.2,.7,.3,1) both",
+          }}
+        >
+          {bulkConfirm ? (
+            <>
+              <span style={{ fontSize: 13, color: "#e6b7c2" }}>
+                Delete {selected.size} image
+                {selected.size === 1 ? "" : "s"} permanently?
+              </span>
+              <button
+                className="nai-btn"
+                onClick={() => setBulkConfirm(false)}
+                disabled={bulkDeleting}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #26263a",
+                  color: "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "8px 14px",
+                  fontSize: 13,
+                  fontFamily: SANS,
+                  cursor: bulkDeleting ? "default" : "pointer",
+                  opacity: bulkDeleting ? 0.6 : 1,
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={bulkDelete}
+                disabled={bulkDeleting}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  background: "#7a2438",
+                  border: "1px solid #7a2438",
+                  color: "#fff",
+                  borderRadius: 8,
+                  padding: "8px 16px",
+                  fontSize: 13,
+                  fontWeight: 500,
+                  fontFamily: SANS,
+                  cursor: bulkDeleting ? "default" : "pointer",
+                }}
+              >
+                {bulkDeleting ? (
+                  <>
+                    <span className="nai-spinner-sm" /> Deleting…
+                  </>
+                ) : (
+                  "Delete"
+                )}
+              </button>
+            </>
+          ) : (
+            <>
+              <span
+                style={{
+                  fontSize: 13,
+                  color: selected.size ? "#e9e7f2" : "#8b88a0",
+                  fontFamily: SANS,
+                  minWidth: 88,
+                }}
+              >
+                {selected.size
+                  ? `${selected.size} selected`
+                  : "Select images…"}
+              </span>
+              <button
+                className="nai-btn"
+                onClick={allPicked ? () => setSelected(new Set()) : selectAll}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #26263a",
+                  color: "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "8px 14px",
+                  fontSize: 13,
+                  fontFamily: SANS,
+                  cursor: "pointer",
+                }}
+              >
+                {allPicked ? "Clear" : "Select all"}
+              </button>
+              <button
+                className="nai-btn"
+                onClick={exitSelect}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #26263a",
+                  color: "#8b88a0",
+                  borderRadius: 8,
+                  padding: "8px 14px",
+                  fontSize: 13,
+                  fontFamily: SANS,
+                  cursor: "pointer",
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                className={selected.size ? "nai-del" : undefined}
+                onClick={() => selected.size && setBulkConfirm(true)}
+                disabled={!selected.size}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #3a2030",
+                  color: "#e07a8b",
+                  borderRadius: 8,
+                  padding: "8px 16px",
+                  fontSize: 13,
+                  fontWeight: 500,
+                  fontFamily: SANS,
+                  cursor: selected.size ? "pointer" : "default",
+                  opacity: selected.size ? 1 : 0.45,
+                }}
+              >
+                Delete{selected.size ? ` ${selected.size}` : ""}
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Add images modal */}
       {addModal && (
