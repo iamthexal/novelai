@@ -16,6 +16,8 @@ import { pathToScope, scopeToPath } from "@/lib/scope";
 const GRID_COLUMNS = 5; // 2–8
 const SHOW_PROMPT_OVERLAY = true;
 const SORT_NEWEST_FIRST = true;
+/** Tiles rendered per page. Pagination only appears once a view exceeds this. */
+const PAGE_SIZE = 100;
 
 const MONTHS = [
   "January",
@@ -240,6 +242,23 @@ function filterItems(
   });
 }
 
+/**
+ * Page numbers to show in the pager: always the first, last, and current
+ * page with its neighbours; gaps are marked with an "…" ellipsis token.
+ */
+function pageWindow(current: number, count: number): (number | "…")[] {
+  if (count <= 7)
+    return Array.from({ length: count }, (_, i) => i + 1);
+  const out: (number | "…")[] = [1];
+  const lo = Math.max(2, current - 1);
+  const hi = Math.min(count - 1, current + 1);
+  if (lo > 2) out.push("…");
+  for (let p = lo; p <= hi; p++) out.push(p);
+  if (hi < count - 1) out.push("…");
+  out.push(count);
+  return out;
+}
+
 /** Round uploader avatar — the profile picture, or initials as a fallback. */
 function Avatar({
   name,
@@ -310,6 +329,7 @@ export default function Archive({
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState("");
   const [favOnly, setFavOnly] = useState(false);
+  const [page, setPage] = useState(1); // 1-indexed; only matters above PAGE_SIZE
   const [expanded, setExpanded] = useState<Expanded>({});
   const [dragging, setDragging] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
@@ -324,6 +344,9 @@ export default function Archive({
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
   if (!supabaseRef.current) supabaseRef.current = createClient();
   const supabase = supabaseRef.current;
+
+  // The scrollable grid container — reset to the top when paging.
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Local preview object URLs for optimistic (uploading) tiles.
   const pendingUrlsRef = useRef<string[]>([]);
@@ -632,6 +655,19 @@ export default function Archive({
     const flat = filterItems(all, search, favOnly, scope).slice();
     if (!newestFirst) flat.reverse();
 
+    // Paginate the filtered list so only one page's worth of tiles is ever
+    // rendered — a day view or "all images" with thousands of items would
+    // otherwise build every tile at once. The tree, counts, and lightbox
+    // navigation still work off the full list; only the grid is sliced.
+    const totalFiltered = flat.length;
+    const paginated = totalFiltered > PAGE_SIZE;
+    const pageCount = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
+    const currentPage = Math.min(Math.max(1, page), pageCount);
+    const pageStart = (currentPage - 1) * PAGE_SIZE;
+    const paged = paginated
+      ? flat.slice(pageStart, pageStart + PAGE_SIZE)
+      : flat;
+
     // Show per-tile uploader avatars only when the gallery has more than one.
     const multiUploader = new Set(all.map((i) => i.uploaderId)).size > 1;
 
@@ -737,7 +773,7 @@ export default function Archive({
         }[];
       }
     >();
-    flat.forEach((it) => {
+    paged.forEach((it) => {
       const d = new Date(it.ts);
       const key = d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate();
       if (!gmap.has(key))
@@ -871,6 +907,16 @@ export default function Archive({
       dragging: dragging > 0,
       lightbox: !!lb,
       lb,
+      pager: paginated
+        ? {
+            page: currentPage,
+            pageCount,
+            pages: pageWindow(currentPage, pageCount),
+            rangeStart: pageStart + 1,
+            rangeEnd: Math.min(pageStart + PAGE_SIZE, totalFiltered),
+            total: totalFiltered,
+          }
+        : null,
     };
   }, [
     items,
@@ -881,8 +927,20 @@ export default function Archive({
     dragging,
     lightboxId,
     ready,
+    page,
     go,
   ]);
+
+  // Any change to what's being shown returns to the first page.
+  useEffect(() => {
+    setPage(1);
+  }, [scope, search, favOnly]);
+
+  // Keep the page in range if the filtered count shrinks (e.g. a deletion).
+  useEffect(() => {
+    const pc = view.pager?.pageCount ?? 1;
+    if (page > pc) setPage(pc);
+  }, [view.pager, page]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
   useEffect(() => {
@@ -916,6 +974,10 @@ export default function Archive({
       addFiles(fs);
       setAddModal(false);
     }
+  };
+  const goToPage = (p: number) => {
+    setPage(p);
+    mainScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
   };
   const lbToggleFav = () => {
     const it = items.find((i) => i.id === lightboxId);
@@ -1380,6 +1442,7 @@ export default function Archive({
         </header>
 
         <div
+          ref={mainScrollRef}
           style={{
             flex: 1,
             overflowY: "auto",
@@ -1574,6 +1637,113 @@ export default function Archive({
               </div>
             </section>
           ))}
+
+          {view.pager && (
+            <nav
+              aria-label="Pagination"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexWrap: "wrap",
+                gap: 8,
+                marginTop: 8,
+                paddingTop: 8,
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11.5,
+                  color: "#5d5a75",
+                  fontFamily: MONO,
+                  marginRight: 6,
+                }}
+              >
+                {view.pager.rangeStart}–{view.pager.rangeEnd} of{" "}
+                {view.pager.total}
+              </span>
+              <button
+                className="nai-btn"
+                onClick={() => goToPage(view.pager!.page - 1)}
+                disabled={view.pager.page <= 1}
+                aria-label="Previous page"
+                style={{
+                  background: "#181824",
+                  border: "1px solid #26263a",
+                  color: view.pager.page <= 1 ? "#4f4c66" : "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "6px 12px",
+                  fontSize: 12.5,
+                  fontFamily: SANS,
+                  cursor: view.pager.page <= 1 ? "default" : "pointer",
+                }}
+              >
+                ‹ Prev
+              </button>
+              {view.pager.pages.map((p, i) =>
+                p === "…" ? (
+                  <span
+                    key={"gap" + i}
+                    style={{
+                      fontSize: 12.5,
+                      color: "#4f4c66",
+                      fontFamily: MONO,
+                      padding: "0 2px",
+                    }}
+                  >
+                    …
+                  </span>
+                ) : (
+                  <button
+                    key={p}
+                    className="nai-btn"
+                    onClick={() => goToPage(p)}
+                    aria-label={"Page " + p}
+                    aria-current={p === view.pager!.page ? "page" : undefined}
+                    style={{
+                      minWidth: 34,
+                      background: p === view.pager!.page ? "#6c5ce7" : "#181824",
+                      border:
+                        "1px solid " +
+                        (p === view.pager!.page ? "#6c5ce7" : "#26263a"),
+                      color: p === view.pager!.page ? "#fff" : "#cfcbe4",
+                      borderRadius: 8,
+                      padding: "6px 10px",
+                      fontSize: 12.5,
+                      fontFamily: MONO,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {p}
+                  </button>
+                ),
+              )}
+              <button
+                className="nai-btn"
+                onClick={() => goToPage(view.pager!.page + 1)}
+                disabled={view.pager.page >= view.pager.pageCount}
+                aria-label="Next page"
+                style={{
+                  background: "#181824",
+                  border: "1px solid #26263a",
+                  color:
+                    view.pager.page >= view.pager.pageCount
+                      ? "#4f4c66"
+                      : "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "6px 12px",
+                  fontSize: 12.5,
+                  fontFamily: SANS,
+                  cursor:
+                    view.pager.page >= view.pager.pageCount
+                      ? "default"
+                      : "pointer",
+                }}
+              >
+                Next ›
+              </button>
+            </nav>
+          )}
         </div>
       </main>
 
