@@ -38,6 +38,11 @@ const MONO = "var(--font-mono), monospace";
 
 /** How long signed image URLs stay valid (seconds). */
 const SIGNED_URL_TTL = 60 * 60 * 6;
+/**
+ * Rows PostgREST will return in one response (Supabase's db-max-rows default).
+ * Asking for more silently truncates, so loadAll pages through with .range().
+ */
+const ROWS_PER_REQUEST = 1000;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -332,16 +337,26 @@ export default function Archive({
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("images")
-      .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
-      .order("taken_at", { ascending: false });
-    if (error) {
-      setError(error.message);
-      setReady(true);
-      return;
+    // Page through every row: a single select stops at db-max-rows, which in a
+    // newest-first order would hide the oldest images once the archive grows
+    // past that cap (an upload back-dated to a past year would just never show).
+    const rows: ImageRow[] = [];
+    for (let from = 0; ; from += ROWS_PER_REQUEST) {
+      const { data, error } = await supabase
+        .from("images")
+        .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
+        .order("taken_at", { ascending: false })
+        .order("id", { ascending: false }) // stable tiebreak so pages don't overlap
+        .range(from, from + ROWS_PER_REQUEST - 1);
+      if (error) {
+        setError(error.message);
+        setReady(true);
+        return;
+      }
+      const batch = (data ?? []) as ImageRow[];
+      rows.push(...batch);
+      if (batch.length < ROWS_PER_REQUEST) break;
     }
-    const rows = (data ?? []) as ImageRow[];
     // Only hash our own images for duplicate detection (dedup is per-user).
     hashesRef.current = new Set(
       rows
@@ -360,12 +375,14 @@ export default function Archive({
     });
 
     // Resolve a signed URL for each stored file.
+    // Signed in batches for the same reason the rows are: one request carrying
+    // thousands of paths is the case that breaks first as the archive grows.
     const urlByPath: Record<string, string> = {};
-    if (rows.length) {
+    for (let i = 0; i < rows.length; i += ROWS_PER_REQUEST) {
       const { data: signed } = await supabase.storage
         .from("images")
         .createSignedUrls(
-          rows.map((r) => r.storage_path),
+          rows.slice(i, i + ROWS_PER_REQUEST).map((r) => r.storage_path),
           SIGNED_URL_TTL,
         );
       signed?.forEach((s) => {
