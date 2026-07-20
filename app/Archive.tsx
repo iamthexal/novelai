@@ -8,7 +8,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { pathToScope, scopeToPath } from "@/lib/scope";
 import {
@@ -52,6 +52,8 @@ const MONO = "var(--font-mono), monospace";
  * Asking for more silently truncates, so loadAll pages through with .range().
  */
 const ROWS_PER_REQUEST = 1000;
+/** Tiles rendered at once. Smaller pages keep image downloads responsive. */
+const PAGE_SIZE = 60;
 /**
  * Ids/paths per delete request. Kept small because `.in()` ids travel in the
  * query string, and a bulk selection can be thousands of images.
@@ -323,18 +325,21 @@ export default function Archive({
   userId: string;
   userEmail: string;
 }) {
-  const router = useRouter();
   const pathname = usePathname();
   // The current date view is driven by the URL (/, /y/2026, /y/2026/7/15…).
   const scope = pathToScope(pathname.split("/").filter(Boolean)) ?? "all";
-  const go = useCallback(
-    (s: string) => router.push(scopeToPath(s)),
-    [router],
-  );
+  // Date scopes are only client-side filters. Updating browser history directly
+  // keeps Archive mounted, so a click does not refetch the entire database.
+  const go = useCallback((s: string) => {
+    window.history.pushState(null, "", scopeToPath(s));
+  }, []);
 
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState("");
   const [favOnly, setFavOnly] = useState(false);
+  const [page, setPage] = useState(1);
+  // Display URLs are resolved lazily for the current page and cached by ref.
+  const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Expanded>({});
   const [dragging, setDragging] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
@@ -361,6 +366,8 @@ export default function Archive({
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
+  // Refs already resolved or in flight, preventing duplicate signing requests.
+  const resolvedRefsRef = useRef<Set<string>>(new Set());
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
@@ -403,26 +410,16 @@ export default function Archive({
       profById[p.id] = p;
     });
 
-    // Resolve every file (full image + thumbnail) to a displayable URL. The
-    // storage layer groups by provider, so a mixed Supabase/Blob archive
-    // resolves in one pass.
-    const refs: FileRef[] = [];
-    rows.forEach((r) => {
-      const provider = r.storage_provider ?? "supabase";
-      refs.push({ provider, locator: r.storage_path });
-      if (r.thumb_path) refs.push({ provider, locator: r.thumb_path });
-    });
-    const urlByRef = await resolveUrls(supabase, refs);
-
+    // Keep lightweight locators in memory. Supabase URLs are signed lazily for
+    // visible tiles; Blob URLs are already public and can be used immediately.
     const next: Item[] = rows.map((r) => {
       const p = profById[r.user_id];
       const provider = r.storage_provider ?? "supabase";
-      const url = urlByRef[refKey({ provider, locator: r.storage_path })] ?? "";
-      // Images uploaded before thumbnails existed have no thumb_path; the grid
-      // falls back to the full image for those.
-      const thumbUrl = r.thumb_path
-        ? (urlByRef[refKey({ provider, locator: r.thumb_path })] ?? url)
-        : url;
+      const url = provider === "blob" ? r.storage_path : "";
+      // Blob locators are already URLs. Supabase values stay empty until their
+      // page becomes visible and ensureResolved signs the required locator.
+      const thumbUrl =
+        provider === "blob" ? (r.thumb_path ?? r.storage_path) : "";
       return {
         id: r.id,
         ts: Date.parse(r.taken_at),
@@ -444,7 +441,7 @@ export default function Archive({
     next.sort((a, b) => b.ts - a.ts);
     setItems(next);
     setReady(true);
-    // Every item now has a real signed URL; release the local previews.
+    // Server rows have replaced optimistic tiles; visible URLs resolve next.
     if (pendingUrlsRef.current.length) {
       pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       pendingUrlsRef.current = [];
@@ -456,6 +453,36 @@ export default function Archive({
       setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
     }
   }, [supabase, userId]);
+
+  const ensureResolved = useCallback(
+    async (refs: FileRef[]) => {
+      const missing: FileRef[] = [];
+      const seen = new Set<string>();
+      refs.forEach((ref) => {
+        if (!ref.locator) return;
+        const key = refKey(ref);
+        if (seen.has(key) || resolvedRefsRef.current.has(key)) return;
+        seen.add(key);
+        resolvedRefsRef.current.add(key);
+        missing.push(ref);
+      });
+      if (!missing.length) return;
+
+      try {
+        const urls = await resolveUrls(supabase, missing);
+        missing.forEach((ref) => {
+          if (!urls[refKey(ref)]) resolvedRefsRef.current.delete(refKey(ref));
+        });
+        if (Object.keys(urls).length) {
+          setResolvedUrls((prev) => ({ ...prev, ...urls }));
+        }
+      } catch {
+        // A later render can retry a failed signing request.
+        missing.forEach((ref) => resolvedRefsRef.current.delete(refKey(ref)));
+      }
+    },
+    [supabase],
+  );
 
   const addFiles = useCallback(
     async (files: File[]) => {
@@ -744,6 +771,7 @@ export default function Archive({
   // after they scroll out of the filter would delete images the user can no
   // longer see.
   useEffect(() => {
+    setPage(1);
     setSelected(new Set());
     setBulkConfirm(false);
     anchorRef.current = null;
@@ -756,6 +784,34 @@ export default function Archive({
     const all = items;
     const flat = filterItems(all, search, favOnly, scope).slice();
     if (!newestFirst) flat.reverse();
+
+    const pageCount = Math.max(1, Math.ceil(flat.length / PAGE_SIZE));
+    const currentPage = Math.min(page, pageCount);
+    const pageStart = (currentPage - 1) * PAGE_SIZE;
+    const paged = flat.slice(pageStart, pageStart + PAGE_SIZE);
+    const nextPage =
+      currentPage < pageCount
+        ? flat.slice(pageStart + PAGE_SIZE, pageStart + PAGE_SIZE * 2)
+        : [];
+
+    const tileRefs = (list: Item[]): FileRef[] =>
+      list
+        .filter((it) => !it.pending)
+        .map((it) => ({
+          provider: it.provider,
+          locator: it.thumbPath ?? it.storagePath,
+        }));
+    const visibleRefs = tileRefs(paged);
+    const prefetchRefs = tileRefs(nextPage);
+    if (lightboxId) {
+      const open = all.find((it) => it.id === lightboxId);
+      if (open && !open.pending) {
+        visibleRefs.push({
+          provider: open.provider,
+          locator: open.storagePath,
+        });
+      }
+    }
 
     // Show per-tile uploader avatars only when the gallery has more than one.
     const multiUploader = new Set(all.map((i) => i.uploaderId)).size > 1;
@@ -863,7 +919,7 @@ export default function Archive({
         }[];
       }
     >();
-    flat.forEach((it) => {
+    paged.forEach((it) => {
       const d = new Date(it.ts);
       const key = d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate();
       if (!gmap.has(key))
@@ -878,7 +934,15 @@ export default function Archive({
         id: it.id,
         // Tiles paint at ~200px wide — the full-resolution PNG here was the
         // bulk of the egress bill. The lightbox still loads `it.url`.
-        url: it.thumbUrl || it.url,
+        url:
+          resolvedUrls[
+            refKey({
+              provider: it.provider,
+              locator: it.thumbPath ?? it.storagePath,
+            })
+          ] ||
+          it.thumbUrl ||
+          it.url,
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
@@ -953,7 +1017,10 @@ export default function Archive({
       if (it) {
         const d = new Date(it.ts);
         lb = {
-          url: it.url,
+          url:
+            resolvedUrls[
+              refKey({ provider: it.provider, locator: it.storagePath })
+            ] || it.url,
           name: it.name,
           dateLabel:
             MONTHS[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear(),
@@ -988,7 +1055,21 @@ export default function Archive({
       groups,
       // Visible tiles the user is allowed to delete, in display order — drives
       // "Select all" and shift-click ranges.
-      selectableIds: flat.filter((i) => i.owned && !i.pending).map((i) => i.id),
+      selectableIds: paged
+        .filter((i) => i.owned && !i.pending)
+        .map((i) => i.id),
+      visibleRefs,
+      prefetchRefs,
+      pager:
+        flat.length > PAGE_SIZE
+          ? {
+              page: currentPage,
+              pageCount,
+              start: pageStart + 1,
+              end: Math.min(pageStart + PAGE_SIZE, flat.length),
+              total: flat.length,
+            }
+          : null,
       gridCols: cols,
       showPrompts: SHOW_PROMPT_OVERLAY,
       scopeTitle,
@@ -1013,8 +1094,34 @@ export default function Archive({
     dragging,
     lightboxId,
     ready,
+    page,
+    resolvedUrls,
     go,
   ]);
+
+  // Keep the page valid after deletes or a filter narrows the result set.
+  useEffect(() => {
+    if (view.pager && page > view.pager.pageCount) {
+      setPage(view.pager.pageCount);
+    }
+  }, [view.pager, page]);
+
+  // Resolve the current page first, then warm the next page while the user is
+  // looking at this one. Old rows without thumbnails resolve their full image.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    void ensureResolved(view.visibleRefs).then(() => {
+      if (cancelled || !view.prefetchRefs.length) return;
+      timer = window.setTimeout(() => {
+        void ensureResolved(view.prefetchRefs);
+      }, 250);
+    });
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [view.visibleRefs, view.prefetchRefs, ensureResolved]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
   useEffect(() => {
@@ -1055,11 +1162,16 @@ export default function Archive({
   };
   const lbDownload = async () => {
     const it = items.find((i) => i.id === lightboxId);
-    if (!it || !it.url) return;
+    const src = it
+      ? resolvedUrls[
+          refKey({ provider: it.provider, locator: it.storagePath })
+        ] || it.url
+      : "";
+    if (!it || !src) return;
     try {
       // Signed URLs are cross-origin, so fetch to a blob to force a real
       // download with the original filename.
-      const res = await fetch(it.url);
+      const res = await fetch(src);
       const blob = await res.blob();
       const obj = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1068,7 +1180,7 @@ export default function Archive({
       a.click();
       URL.revokeObjectURL(obj);
     } catch {
-      window.open(it.url, "_blank");
+      window.open(src, "_blank");
     }
   };
   const lbConfirmDelete = async () => {
@@ -1702,20 +1814,34 @@ export default function Archive({
                       userSelect: selectMode ? "none" : undefined,
                     }}
                   >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={img.url}
-                      alt={img.name}
-                      loading="lazy"
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        objectFit: "cover",
-                        display: "block",
-                        opacity: img.pending ? 0.55 : 1,
-                        transition: "opacity .3s ease",
-                      }}
-                    />
+                    {img.url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={img.url}
+                        alt={img.name}
+                        loading="lazy"
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                          display: "block",
+                          opacity: img.pending ? 0.55 : 1,
+                          transition: "opacity .3s ease",
+                        }}
+                      />
+                    ) : (
+                      <div
+                        style={{
+                          position: "absolute",
+                          inset: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <span className="nai-spinner" aria-label="Loading" />
+                      </div>
+                    )}
                     {img.pending && (
                       <div
                         style={{
@@ -1816,6 +1942,71 @@ export default function Archive({
               </div>
             </section>
           ))}
+
+          {view.pager && (
+            <nav
+              aria-label="Gallery pages"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 12,
+                padding: "8px 0 36px",
+                color: "#8b88a0",
+                fontFamily: MONO,
+                fontSize: 12,
+              }}
+            >
+              <span>
+                {view.pager.start}–{view.pager.end} of {view.pager.total}
+              </span>
+              <button
+                className="nai-btn"
+                disabled={view.pager.page === 1}
+                onClick={() => {
+                  setPage((p) => Math.max(1, p - 1));
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #2b2b42",
+                  color: "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "7px 12px",
+                  cursor: view.pager.page === 1 ? "default" : "pointer",
+                  opacity: view.pager.page === 1 ? 0.45 : 1,
+                }}
+              >
+                Previous
+              </button>
+              <span>
+                Page {view.pager.page} of {view.pager.pageCount}
+              </span>
+              <button
+                className="nai-btn"
+                disabled={view.pager.page === view.pager.pageCount}
+                onClick={() => {
+                  setPage((p) => Math.min(view.pager!.pageCount, p + 1));
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                style={{
+                  background: "#181824",
+                  border: "1px solid #2b2b42",
+                  color: "#cfcbe4",
+                  borderRadius: 8,
+                  padding: "7px 12px",
+                  cursor:
+                    view.pager.page === view.pager.pageCount
+                      ? "default"
+                      : "pointer",
+                  opacity:
+                    view.pager.page === view.pager.pageCount ? 0.45 : 1,
+                }}
+              >
+                Next
+              </button>
+            </nav>
+          )}
         </div>
       </main>
 
@@ -2141,18 +2332,22 @@ export default function Archive({
               minWidth: 0,
             }}
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={view.lb.url}
-              alt={view.lb.name}
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                maxWidth: "100%",
-                maxHeight: "100%",
-                borderRadius: 10,
-                boxShadow: "0 12px 60px rgba(0,0,0,.6)",
-              }}
-            />
+            {view.lb.url ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={view.lb.url}
+                alt={view.lb.name}
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  maxWidth: "100%",
+                  maxHeight: "100%",
+                  borderRadius: 10,
+                  boxShadow: "0 12px 60px rgba(0,0,0,.6)",
+                }}
+              />
+            ) : (
+              <span className="nai-spinner" aria-label="Loading" />
+            )}
           </div>
           <div
             onClick={(e) => e.stopPropagation()}
