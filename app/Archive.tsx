@@ -368,6 +368,8 @@ export default function Archive({
   const hashesRef = useRef<Set<string>>(new Set());
   // Refs already resolved or in flight, preventing duplicate signing requests.
   const resolvedRefsRef = useRef<Set<string>>(new Set());
+  // Legacy Supabase images are upgraded once per session, one at a time.
+  const backfillAttemptedRef = useRef<Set<string>>(new Set());
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
@@ -1122,6 +1124,74 @@ export default function Archive({
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [view.visibleRefs, view.prefetchRefs, ensureResolved]);
+
+  // Older Supabase rows predate thumbnails. Once one of those originals is
+  // already visible (and therefore downloaded), create and store a thumbnail
+  // in the background. One-at-a-time pacing avoids an upload/database spike.
+  useEffect(() => {
+    const candidate = items.find(
+      (it) =>
+        it.owned &&
+        !it.pending &&
+        it.provider === "supabase" &&
+        !it.thumbPath &&
+        !backfillAttemptedRef.current.has(it.id) &&
+        !!resolvedUrls[
+          refKey({ provider: "supabase", locator: it.storagePath })
+        ],
+    );
+    if (!candidate) return;
+
+    const timer = window.setTimeout(() => {
+      backfillAttemptedRef.current.add(candidate.id);
+      void (async () => {
+        const source =
+          resolvedUrls[
+            refKey({ provider: "supabase", locator: candidate.storagePath })
+          ];
+        if (!source) return;
+
+        try {
+          const response = await fetch(source);
+          if (!response.ok) return;
+          const original = await response.blob();
+          const file = new File([original], candidate.name, {
+            type: original.type || "image/png",
+          });
+          const thumb = await makeThumbnail(file);
+          if (!thumb) return;
+
+          const thumbPath = userId + "/" + candidate.id + ".thumb.webp";
+          const uploaded = await supabase.storage
+            .from("images")
+            .upload(thumbPath, thumb, {
+              contentType: "image/webp",
+              upsert: true,
+            });
+          if (uploaded.error) return;
+
+          const saved = await supabase
+            .from("images")
+            .update({ thumb_path: thumbPath })
+            .eq("id", candidate.id);
+          if (saved.error) {
+            await supabase.storage.from("images").remove([thumbPath]);
+            return;
+          }
+
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === candidate.id ? { ...it, thumbPath } : it,
+            ),
+          );
+        } catch {
+          // Backfill is an optimization; a failure must never break browsing.
+        }
+      })();
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [items, resolvedUrls, supabase, userId]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
   useEffect(() => {
