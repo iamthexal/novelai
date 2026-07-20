@@ -19,25 +19,11 @@ export default function InviteForm({ email }: { email: string }) {
     setError(null);
     try {
       const supabase = createClient();
-      // Returns a status rather than raising, so the server can count failed
-      // attempts (a raised exception would roll the counter back).
-      const { data, error } = await supabase.rpc("redeem_invite_code", {
+      const { error } = await supabase.rpc("redeem_invite_code", {
         p_code: trimmed,
       });
       if (error) {
         setError(error.message);
-        setBusy(false);
-        return;
-      }
-      if (data === "rate_limited") {
-        setError(
-          "Too many incorrect codes. Wait an hour and try again, or ask for a fresh invite.",
-        );
-        setBusy(false);
-        return;
-      }
-      if (data !== "ok") {
-        setError("That code isn't valid, or it has already been used.");
         setBusy(false);
         return;
       }

@@ -35,12 +35,6 @@ In the Supabase dashboard open **SQL Editor** and run each migration in
    makes it a **shared** gallery: every activated member sees all images, while
    insert/update/delete stay owner-only (a friend can view but can't delete your
    images).
-4. [`0004_uploader_profiles.sql`](supabase/migrations/0004_uploader_profiles.sql)
-   — captures each member's name/avatar from their OAuth identity so the
-   gallery can show who uploaded what.
-5. [`0005_invite_hardening.sql`](supabase/migrations/0005_invite_hardening.sql)
-   — makes invite codes unguessable: `mint_invite_code()` for high-entropy
-   codes, plus a per-user throttle on failed redemptions.
 
 ## 3. Enable OAuth providers
 
@@ -67,20 +61,14 @@ https://your-app.vercel.app/**
 
 ## 4. Mint invite codes
 
-Run this in the SQL Editor for each friend, then share the code it returns:
+Run this in the SQL Editor for each friend, then share the code:
 
 ```sql
-select public.mint_invite_code('for Sam');
--- A3F2-9B01-7C4D-E856
+insert into public.invite_codes (code, note) values ('SUNSET-4821', 'for Sam');
 ```
 
 Codes are single-use; redeeming one creates the caller's profile and marks the
-code used. Entry is case-insensitive and ignores the hyphens.
-
-> Don't hand-write codes. Anyone with a Google account can sign in and call
-> `redeem_invite_code()`, so a memorable code like `SUNSET-4821` is guessable.
-> `mint_invite_code()` issues 64 bits of entropy, and failed attempts are
-> throttled at 8 per hour per account.
+code used.
 
 ## 5. Configure environment variables
 
