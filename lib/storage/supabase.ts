@@ -57,12 +57,15 @@ function writeCache(cache: Cache) {
   }
 }
 
-/** Drop entries that are expired or no longer referenced by any image. */
-function pruneCache(cache: Cache, live: Set<Locator>): Cache {
+/**
+ * Drop expired entries. Deletions remove their own keys explicitly; keeping
+ * other live entries matters now that URLs resolve one gallery page at a time.
+ */
+function pruneCache(cache: Cache): Cache {
   const now = Date.now();
   const next: Cache = {};
   for (const [locator, entry] of Object.entries(cache)) {
-    if (entry.exp > now && live.has(locator)) next[locator] = entry;
+    if (entry.exp > now) next[locator] = entry;
   }
   return next;
 }
@@ -130,7 +133,7 @@ export async function resolveUrls(
   const out: Record<Locator, string> = {};
   if (!locators.length) return out;
 
-  const cache = pruneCache(readCache(), new Set(locators));
+  const cache = pruneCache(readCache());
   const cutoff = Date.now() + REFRESH_MARGIN_MS;
 
   const stale: Locator[] = [];
