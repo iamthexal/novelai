@@ -299,16 +299,9 @@ export default function Archive({
 }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   // The current date view is driven by the URL (/, /y/2026, /y/2026/7/15…).
   const scope = pathToScope(pathname.split("/").filter(Boolean)) ?? "all";
-  const go = useCallback(
-    (s: string) => {
-      router.push(scopeToPath(s));
-      setSidebarOpen(false);
-    },
-    [router],
-  );
+  const go = useCallback((s: string) => router.push(scopeToPath(s)), [router]);
 
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState("");
@@ -670,15 +663,6 @@ export default function Archive({
     };
   }, [addModal, lightboxOpen]);
 
-  useEffect(() => {
-    if (!sidebarOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSidebarOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [sidebarOpen]);
-
   // Reset the delete-confirmation whenever the open image changes / closes.
   useEffect(() => {
     setConfirmDelete(false);
@@ -1035,12 +1019,7 @@ export default function Archive({
   return (
     <div className="nai-shell" style={S.root}>
       {/* Sidebar */}
-      <aside
-        id="archive-sidebar"
-        className={`nai-sidebar${sidebarOpen ? " is-open" : ""}`}
-        aria-label="Archive navigation"
-        style={S.aside}
-      >
+      <aside style={S.aside}>
         <div
           style={{
             padding: "22px 20px 16px",
@@ -1072,7 +1051,6 @@ export default function Archive({
         >
           <input
             className="nai-search"
-            aria-label="Search image prompts"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search prompts…"
@@ -1110,8 +1088,6 @@ export default function Archive({
               className="nai-btn"
               onClick={() => setFavOnly((v) => !v)}
               title="Show favorites only"
-              aria-label="Show favorites only"
-              aria-pressed={favOnly}
               style={{
                 width: 40,
                 background: view.favBg,
@@ -1139,40 +1115,30 @@ export default function Archive({
             <div key={yr.key} style={{ animation: "fadeUp .25s ease both" }}>
               <div
                 className="nai-row"
+                onClick={yr.onToggle}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: 8,
                   padding: "8px 10px",
                   borderRadius: 8,
+                  cursor: "pointer",
                   marginTop: 4,
                 }}
               >
-                <button
-                  type="button"
-                  className="nai-tree-toggle"
-                  onClick={yr.onToggle}
-                  aria-expanded={yr.expanded}
-                  aria-label={`${yr.expanded ? "Collapse" : "Expand"} ${yr.label}`}
+                <span
                   style={{
                     fontSize: 10,
                     color: "#5d5a75",
+                    width: 10,
+                    display: "inline-block",
+                    transform: yr.chev,
+                    transition: "transform .15s",
                   }}
                 >
-                  <span
-                    aria-hidden
-                    style={{
-                      display: "inline-block",
-                      transform: yr.chev,
-                      transition: "transform .15s",
-                    }}
-                  >
-                    ▶
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="nai-tree-label"
+                  ▶
+                </span>
+                <span
                   onClick={yr.onSelect}
                   style={{
                     fontFamily: SERIF,
@@ -1182,7 +1148,7 @@ export default function Archive({
                   }}
                 >
                   {yr.label}
-                </button>
+                </span>
                 <span
                   style={{
                     fontSize: 11,
@@ -1205,44 +1171,34 @@ export default function Archive({
                     <div key={mo.key}>
                       <div
                         className="nai-row"
+                        onClick={mo.onToggle}
                         style={{
                           display: "flex",
                           alignItems: "center",
                           gap: 8,
                           padding: "6px 10px",
                           borderRadius: 7,
+                          cursor: "pointer",
                         }}
                       >
-                        <button
-                          type="button"
-                          className="nai-tree-toggle"
-                          onClick={mo.onToggle}
-                          aria-expanded={mo.expanded}
-                          aria-label={`${mo.expanded ? "Collapse" : "Expand"} ${mo.label}`}
+                        <span
                           style={{
                             fontSize: 9,
                             color: "#5d5a75",
+                            width: 9,
+                            display: "inline-block",
+                            transform: mo.chev,
+                            transition: "transform .15s",
                           }}
                         >
-                          <span
-                            aria-hidden
-                            style={{
-                              display: "inline-block",
-                              transform: mo.chev,
-                              transition: "transform .15s",
-                            }}
-                          >
-                            ▶
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="nai-tree-label"
+                          ▶
+                        </span>
+                        <span
                           onClick={mo.onSelect}
                           style={{ fontSize: 13.5, color: mo.color, flex: 1 }}
                         >
                           {mo.label}
-                        </button>
+                        </span>
                         <span
                           style={{
                             fontSize: 10.5,
@@ -1262,10 +1218,9 @@ export default function Archive({
                           }}
                         >
                           {mo.days.map((dy) => (
-                            <button
-                              type="button"
+                            <div
                               key={dy.key}
-                              className="nai-row nai-day-button"
+                              className="nai-row"
                               onClick={dy.onSelect}
                               style={{
                                 display: "flex",
@@ -1275,9 +1230,6 @@ export default function Archive({
                                 borderRadius: 6,
                                 cursor: "pointer",
                                 background: dy.bg,
-                                border: 0,
-                                width: "100%",
-                                fontFamily: SANS,
                               }}
                             >
                               <span
@@ -1298,7 +1250,7 @@ export default function Archive({
                               >
                                 {dy.count}
                               </span>
-                            </button>
+                            </div>
                           ))}
                         </div>
                       )}
@@ -1355,15 +1307,6 @@ export default function Archive({
         </div>
       </aside>
 
-      {sidebarOpen && (
-        <button
-          type="button"
-          className="nai-sidebar-scrim"
-          aria-label="Close archive navigation"
-          onClick={() => setSidebarOpen(false)}
-        />
-      )}
-
       {/* Main */}
       <main
         className="nai-main"
@@ -1387,16 +1330,6 @@ export default function Archive({
             WebkitBackdropFilter: "blur(14px) saturate(125%)",
           }}
         >
-          <button
-            type="button"
-            className="nai-btn nai-menu-button"
-            aria-label="Open archive navigation"
-            aria-controls="archive-sidebar"
-            aria-expanded={sidebarOpen}
-            onClick={() => setSidebarOpen(true)}
-          >
-            <span aria-hidden>☰</span>
-          </button>
           <div style={{ flex: 1, minWidth: 0 }}>
             {view.crumbs.length > 1 && (
               <div
@@ -1639,7 +1572,7 @@ export default function Archive({
                       style={{
                         width: "100%",
                         height: "100%",
-                        objectFit: "contain",
+                        objectFit: "cover",
                         display: "block",
                         opacity: img.pending ? 0.55 : 1,
                         transition: "opacity .3s ease",
@@ -1692,7 +1625,6 @@ export default function Archive({
                     )}
                     {view.showPrompts && !img.pending && (
                       <figcaption
-                        className="nai-caption"
                         style={{
                           position: "absolute",
                           left: 0,
