@@ -11,6 +11,7 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { pathToScope, scopeToPath } from "@/lib/scope";
+import { createZip, uniqueName } from "@/lib/zip";
 
 /* ---------- Design-time configuration (was DC editor props) ---------- */
 const GRID_COLUMNS = 5; // 2–8
@@ -989,12 +990,40 @@ export default function Archive({
     const chosen = items.filter((i) => selectedIds.has(i.id) && i.url);
     if (!chosen.length) return;
     setBulkDownloading(true);
-    for (const it of chosen) {
-      await downloadOne(it);
-      // Small gap so the browser registers each download separately.
-      await new Promise((r) => setTimeout(r, 250));
+    try {
+      // A single pick just downloads the file directly; multiple are bundled
+      // into one .zip so the user gets a single download.
+      if (chosen.length === 1) {
+        await downloadOne(chosen[0]);
+        return;
+      }
+      const used = new Set<string>();
+      const files: { name: string; data: Uint8Array }[] = [];
+      for (const it of chosen) {
+        try {
+          const res = await fetch(it.url);
+          const data = new Uint8Array(await res.arrayBuffer());
+          const name = uniqueName(it.name || "image.png", used);
+          used.add(name);
+          files.push({ name, data });
+        } catch {
+          // Skip any image that fails to fetch; bundle the rest.
+        }
+      }
+      if (!files.length) {
+        setError("Couldn't download the selected images.");
+        return;
+      }
+      const blob = createZip(files);
+      const obj = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = obj;
+      a.download = `novelai-images-${files.length}.zip`;
+      a.click();
+      URL.revokeObjectURL(obj);
+    } finally {
+      setBulkDownloading(false);
     }
-    setBulkDownloading(false);
   }, [items, selectedIds, downloadOne]);
 
   // Deletes only the selected images the current user owns.
