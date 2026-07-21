@@ -35,7 +35,11 @@ body {
     );
   background-attachment: fixed;
   background-repeat: repeat, no-repeat, no-repeat, no-repeat;
-  background-size: 140px 140px, auto, auto, auto;
+  background-size:
+    140px 140px,
+    auto,
+    auto,
+    auto;
 }
 
 * {
@@ -227,6 +231,175 @@ input::placeholder {
 }
 .nai-crumb:hover {
   color: #cdc0ff;
+}
+
+/* Accessible interaction primitives used by the archive tree and gallery. */
+.nai-tree-toggle,
+.nai-tree-label {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+.nai-tree-toggle {
+  width: 18px;
+  min-width: 18px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.nai-day-button,
+.nai-group-button {
+  color: inherit;
+}
+.nai-menu-button {
+  display: none;
+  width: 38px;
+  height: 38px;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  border: 1px solid #26263a;
+  border-radius: 9px;
+  background: #181824;
+  color: #cfcbe4;
+  font-size: 17px;
+  cursor: pointer;
+}
+.nai-sidebar-scrim {
+  display: none;
+}
+.nai-caption {
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease;
+}
+.nai-fig:hover .nai-caption,
+.nai-fig:focus-visible .nai-caption {
+  opacity: 1;
+  transform: none;
+}
+.nai-lightbox-close {
+  align-self: flex-end;
+  width: 32px;
+  height: 32px;
+  margin-bottom: -4px;
+  border: 1px solid #26263a;
+  border-radius: 8px;
+  background: #181824;
+  color: #a5a1bd;
+  cursor: pointer;
+}
+
+.nai-btn:focus-visible,
+.nai-add:focus-visible,
+.nai-search:focus-visible,
+.nai-tree-toggle:focus-visible,
+.nai-tree-label:focus-visible,
+.nai-day-button:focus-visible,
+.nai-group-button:focus-visible,
+.nai-fig:focus-visible,
+.nai-dropzone:focus-visible {
+  outline: 2px solid #b3a1ff;
+  outline-offset: 3px;
+}
+
+@media (max-width: 900px) {
+  .nai-shell {
+    height: 100dvh !important;
+  }
+  .nai-sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 90;
+    width: min(86vw, 300px) !important;
+    transform: translateX(-105%);
+    transition: transform 0.22s cubic-bezier(0.2, 0.7, 0.3, 1);
+    box-shadow: 20px 0 60px rgba(0, 0, 0, 0.45);
+  }
+  .nai-sidebar.is-open {
+    transform: translateX(0);
+  }
+  .nai-sidebar-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    border: 0;
+    background: rgba(5, 5, 10, 0.68);
+    backdrop-filter: blur(2px);
+  }
+  .nai-main {
+    width: 100%;
+  }
+  .nai-menu-button {
+    display: inline-flex;
+  }
+  .nai-header {
+    padding: 14px 16px !important;
+    gap: 12px !important;
+    flex-wrap: wrap;
+  }
+  .nai-header-error {
+    order: 4;
+    width: 100%;
+    max-width: none !important;
+    white-space: normal !important;
+  }
+  .nai-content {
+    padding: 20px 16px 48px !important;
+  }
+  .nai-grid {
+    grid-template-columns: repeat(
+      auto-fill,
+      minmax(min(150px, 100%), 1fr)
+    ) !important;
+    gap: 10px !important;
+  }
+  .nai-lightbox {
+    flex-direction: column;
+  }
+  .nai-lightbox-image {
+    min-height: 45dvh;
+    padding: 16px !important;
+  }
+  .nai-lightbox-panel {
+    width: 100% !important;
+    max-height: 48dvh;
+    padding: 18px !important;
+    border-left: 0 !important;
+    border-top: 1px solid #1f1f2e;
+  }
+}
+
+@media (max-width: 520px) {
+  .nai-header {
+    align-items: center !important;
+  }
+  .nai-header .nai-add {
+    padding: 9px 12px !important;
+  }
+  .nai-content {
+    padding-inline: 12px !important;
+  }
+  .nai-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+  .nai-lightbox-image {
+    min-height: 42dvh;
+    padding: 10px !important;
+  }
+  .nai-lightbox-panel {
+    max-height: 54dvh;
+    padding: 16px !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
