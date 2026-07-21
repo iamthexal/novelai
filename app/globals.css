@@ -258,12 +258,50 @@ input::placeholder {
   outline-offset: 3px;
 }
 
+/* Mobile-only chrome: hidden on desktop, revealed in the ≤900px block below. */
+.nai-hamburger {
+  display: none;
+}
+.nai-drawer-backdrop {
+  display: none;
+}
+
 @media (max-width: 900px) {
   .nai-shell {
     height: 100dvh !important;
   }
+  /* The sidebar becomes a left slide-in drawer. It carries inline styles, so
+     the layout-critical properties need !important to win. */
+  .nai-aside {
+    position: fixed !important;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 80;
+    width: 300px !important;
+    max-width: 86vw;
+    transform: translateX(-102%);
+    transition: transform 0.26s cubic-bezier(0.2, 0.7, 0.3, 1);
+    box-shadow: 0 0 60px rgba(0, 0, 0, 0.6);
+  }
+  .nai-aside.open {
+    transform: translateX(0);
+  }
+  .nai-drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 75;
+    background: rgba(6, 6, 12, 0.62);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+    animation: overlayIn 0.18s ease both;
+  }
+  .nai-hamburger {
+    display: inline-flex !important;
+  }
   .nai-header {
-    padding: 14px 16px !important;
+    padding: 13px 14px !important;
     gap: 12px !important;
     flex-wrap: wrap;
   }
@@ -273,8 +311,14 @@ input::placeholder {
     max-width: none !important;
     white-space: normal !important;
   }
+  .nai-crumbs {
+    display: none !important;
+  }
+  .nai-scope-title {
+    font-size: 21px !important;
+  }
   .nai-content {
-    padding: 20px 16px 48px !important;
+    padding: 18px 14px 72px !important;
   }
   .nai-grid {
     grid-template-columns: repeat(
@@ -283,16 +327,25 @@ input::placeholder {
     ) !important;
     gap: 10px !important;
   }
+  .nai-addlabel {
+    display: none !important;
+  }
+  .nai-add {
+    padding: 10px 12px !important;
+  }
+  /* The real lightbox is a full-screen overlay (position: fixed; inset: 0),
+     so it only needs to stack image-over-details on mobile — not the
+     card-sizing the prototype used. */
   .nai-lightbox {
     flex-direction: column;
   }
   .nai-lightbox-image {
-    min-height: 45dvh;
-    padding: 16px !important;
+    min-height: 44dvh;
+    padding: 14px !important;
   }
   .nai-lightbox-panel {
     width: 100% !important;
-    max-height: 48dvh;
+    max-height: 46dvh;
     padding: 18px !important;
     border-left: 0 !important;
     border-top: 1px solid #1f1f2e;

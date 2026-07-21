@@ -307,7 +307,14 @@ export default function Archive({
   const pathname = usePathname();
   // The current date view is driven by the URL (/, /y/2026, /y/2026/7/15…).
   const scope = pathToScope(pathname.split("/").filter(Boolean)) ?? "all";
-  const go = useCallback((s: string) => router.push(scopeToPath(s)), [router]);
+  // Selecting a scope also closes the mobile navigation drawer.
+  const go = useCallback(
+    (s: string) => {
+      router.push(scopeToPath(s));
+      setDrawerOpen(false);
+    },
+    [router],
+  );
 
   const [items, setItems] = useState<Item[]>([]);
   const [search, setSearch] = useState("");
@@ -319,6 +326,7 @@ export default function Archive({
   const [busy, setBusy] = useState(0); // count of in-flight uploads
   const [error, setError] = useState<string | null>(null);
   const [addModal, setAddModal] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false); // mobile nav drawer
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const addDialogRef = useRef<HTMLDivElement | null>(null);
@@ -715,6 +723,16 @@ export default function Archive({
     setDeleting(false);
   }, [lightboxId]);
 
+  // Escape closes the mobile navigation drawer.
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
   /* ---------- Derived view model (ported from renderVals) ---------- */
   const view = useMemo(() => {
     const newestFirst = SORT_NEWEST_FIRST;
@@ -1064,8 +1082,19 @@ export default function Archive({
 
   return (
     <div className="nai-shell" style={S.root}>
+      {/* Mobile drawer backdrop (hidden on desktop via CSS) */}
+      {drawerOpen && (
+        <div
+          className="nai-drawer-backdrop"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
+
       {/* Sidebar */}
-      <aside style={S.aside}>
+      <aside
+        className={"nai-aside" + (drawerOpen ? " open" : "")}
+        style={S.aside}
+      >
         <div
           style={{
             padding: "22px 20px 16px",
@@ -1376,9 +1405,31 @@ export default function Archive({
             WebkitBackdropFilter: "blur(14px) saturate(125%)",
           }}
         >
+          <button
+            type="button"
+            className="nai-hamburger nai-btn"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Open navigation"
+            style={{
+              width: 40,
+              height: 40,
+              flexShrink: 0,
+              alignItems: "center",
+              justifyContent: "center",
+              background: "#181824",
+              border: "1px solid #26263a",
+              color: "#cfcbe4",
+              borderRadius: 9,
+              fontSize: 16,
+              cursor: "pointer",
+            }}
+          >
+            ☰
+          </button>
           <div style={{ flex: 1, minWidth: 0 }}>
             {view.crumbs.length > 1 && (
               <div
+                className="nai-crumbs"
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -1420,7 +1471,10 @@ export default function Archive({
                 })}
               </div>
             )}
-            <div style={{ fontFamily: SERIF, fontSize: 26, color: "#efecf9" }}>
+            <div
+              className="nai-scope-title"
+              style={{ fontFamily: SERIF, fontSize: 26, color: "#efecf9" }}
+            >
               {view.scopeTitle}
             </div>
             <div
@@ -1471,7 +1525,8 @@ export default function Archive({
               cursor: "pointer",
             }}
           >
-            <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span> Add images
+            <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span>
+            <span className="nai-addlabel">Add images</span>
           </button>
         </header>
 
