@@ -13,7 +13,6 @@ import { createClient } from "@/lib/supabase/client";
 import { pathToScope, scopeToPath } from "@/lib/scope";
 
 /* ---------- Design-time configuration (was DC editor props) ---------- */
-const GRID_COLUMNS = 5; // 2–8
 const SHOW_PROMPT_OVERLAY = true;
 const SORT_NEWEST_FIRST = true;
 
@@ -86,9 +85,9 @@ function buildNaiPrompt(json: unknown): string {
   if (!json || typeof json !== "object") return "";
   const j = json as Record<string, unknown>;
 
-  const caption =
-    (j.v4_prompt as { caption?: Record<string, unknown> } | undefined)
-      ?.caption;
+  const caption = (
+    j.v4_prompt as { caption?: Record<string, unknown> } | undefined
+  )?.caption;
 
   let base = "";
   if (caption && typeof caption.base_caption === "string")
@@ -300,10 +299,14 @@ export default function Archive({
 }) {
   const router = useRouter();
   const pathname = usePathname();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   // The current date view is driven by the URL (/, /y/2026, /y/2026/7/15…).
   const scope = pathToScope(pathname.split("/").filter(Boolean)) ?? "all";
   const go = useCallback(
-    (s: string) => router.push(scopeToPath(s)),
+    (s: string) => {
+      router.push(scopeToPath(s));
+      setSidebarOpen(false);
+    },
     [router],
   );
 
@@ -319,6 +322,9 @@ export default function Archive({
   const [addModal, setAddModal] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const addDialogRef = useRef<HTMLDivElement | null>(null);
+  const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
+  const lightboxOpen = lightboxId !== null;
 
   // One Supabase client for the component's lifetime.
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -538,7 +544,10 @@ export default function Archive({
       setItems((prev) =>
         prev.map((it) => (it.id === id ? { ...it, ...patch } : it)),
       );
-      const { error } = await supabase.from("images").update(patch).eq("id", id);
+      const { error } = await supabase
+        .from("images")
+        .update(patch)
+        .eq("id", id);
       if (error) {
         setError(error.message);
         loadAll();
@@ -603,10 +612,6 @@ export default function Archive({
   useEffect(() => {
     if (!lightboxId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setLightboxId(null);
-        return;
-      }
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         const flat = filterItems(items, search, favOnly, scope);
         const idx = flat.findIndex((it) => it.id === lightboxId);
@@ -618,6 +623,62 @@ export default function Archive({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxId, items, search, favOnly, scope]);
 
+  // Keep keyboard focus inside whichever modal is open, close it with Escape,
+  // and restore focus to the control that opened it.
+  useEffect(() => {
+    const dialog = addModal
+      ? addDialogRef.current
+      : lightboxOpen
+        ? lightboxDialogRef.current
+        : null;
+    if (!dialog) return;
+
+    const previous = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    focusable()[0]?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (addModal) setAddModal(false);
+        else setLightboxId(null);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const controls = focusable();
+      if (!controls.length) return;
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      previous?.focus();
+    };
+  }, [addModal, lightboxOpen]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [sidebarOpen]);
+
   // Reset the delete-confirmation whenever the open image changes / closes.
   useEffect(() => {
     setConfirmDelete(false);
@@ -626,7 +687,6 @@ export default function Archive({
 
   /* ---------- Derived view model (ported from renderVals) ---------- */
   const view = useMemo(() => {
-    const cols = GRID_COLUMNS;
     const newestFirst = SORT_NEWEST_FIRST;
     const all = items;
     const flat = filterItems(all, search, favOnly, scope).slice();
@@ -638,7 +698,10 @@ export default function Archive({
     // Sidebar tree from ALL items
     const treeMap: Record<
       number,
-      { count: number; months: Record<number, { count: number; days: Record<number, number> }> }
+      {
+        count: number;
+        months: Record<number, { count: number; days: Record<number, number> }>;
+      }
     > = {};
     all.forEach((it) => {
       const d = new Date(it.ts);
@@ -690,8 +753,7 @@ export default function Archive({
               chev: expanded[mek] ? "rotate(90deg)" : "none",
               color: sel === mk ? "#b3a1ff" : "#c3bfd8",
               days,
-              onToggle: () =>
-                setExpanded((st) => ({ ...st, [mek]: !st[mek] })),
+              onToggle: () => setExpanded((st) => ({ ...st, [mek]: !st[mek] })),
               onSelect: (e: React.MouseEvent) => {
                 e.stopPropagation();
                 go(mk);
@@ -857,7 +919,6 @@ export default function Archive({
       favColor: favOnly ? "#ffd166" : "#8b88a0",
       tree,
       groups,
-      gridCols: cols,
       showPrompts: SHOW_PROMPT_OVERLAY,
       scopeTitle,
       scopeSub,
@@ -972,9 +1033,14 @@ export default function Archive({
   };
 
   return (
-    <div style={S.root}>
+    <div className="nai-shell" style={S.root}>
       {/* Sidebar */}
-      <aside style={S.aside}>
+      <aside
+        id="archive-sidebar"
+        className={`nai-sidebar${sidebarOpen ? " is-open" : ""}`}
+        aria-label="Archive navigation"
+        style={S.aside}
+      >
         <div
           style={{
             padding: "22px 20px 16px",
@@ -1006,6 +1072,7 @@ export default function Archive({
         >
           <input
             className="nai-search"
+            aria-label="Search image prompts"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search prompts…"
@@ -1043,6 +1110,8 @@ export default function Archive({
               className="nai-btn"
               onClick={() => setFavOnly((v) => !v)}
               title="Show favorites only"
+              aria-label="Show favorites only"
+              aria-pressed={favOnly}
               style={{
                 width: 40,
                 background: view.favBg,
@@ -1070,30 +1139,40 @@ export default function Archive({
             <div key={yr.key} style={{ animation: "fadeUp .25s ease both" }}>
               <div
                 className="nai-row"
-                onClick={yr.onToggle}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: 8,
                   padding: "8px 10px",
                   borderRadius: 8,
-                  cursor: "pointer",
                   marginTop: 4,
                 }}
               >
-                <span
+                <button
+                  type="button"
+                  className="nai-tree-toggle"
+                  onClick={yr.onToggle}
+                  aria-expanded={yr.expanded}
+                  aria-label={`${yr.expanded ? "Collapse" : "Expand"} ${yr.label}`}
                   style={{
                     fontSize: 10,
                     color: "#5d5a75",
-                    width: 10,
-                    display: "inline-block",
-                    transform: yr.chev,
-                    transition: "transform .15s",
                   }}
                 >
-                  ▶
-                </span>
-                <span
+                  <span
+                    aria-hidden
+                    style={{
+                      display: "inline-block",
+                      transform: yr.chev,
+                      transition: "transform .15s",
+                    }}
+                  >
+                    ▶
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="nai-tree-label"
                   onClick={yr.onSelect}
                   style={{
                     fontFamily: SERIF,
@@ -1103,7 +1182,7 @@ export default function Archive({
                   }}
                 >
                   {yr.label}
-                </span>
+                </button>
                 <span
                   style={{
                     fontSize: 11,
@@ -1126,34 +1205,44 @@ export default function Archive({
                     <div key={mo.key}>
                       <div
                         className="nai-row"
-                        onClick={mo.onToggle}
                         style={{
                           display: "flex",
                           alignItems: "center",
                           gap: 8,
                           padding: "6px 10px",
                           borderRadius: 7,
-                          cursor: "pointer",
                         }}
                       >
-                        <span
+                        <button
+                          type="button"
+                          className="nai-tree-toggle"
+                          onClick={mo.onToggle}
+                          aria-expanded={mo.expanded}
+                          aria-label={`${mo.expanded ? "Collapse" : "Expand"} ${mo.label}`}
                           style={{
                             fontSize: 9,
                             color: "#5d5a75",
-                            width: 9,
-                            display: "inline-block",
-                            transform: mo.chev,
-                            transition: "transform .15s",
                           }}
                         >
-                          ▶
-                        </span>
-                        <span
+                          <span
+                            aria-hidden
+                            style={{
+                              display: "inline-block",
+                              transform: mo.chev,
+                              transition: "transform .15s",
+                            }}
+                          >
+                            ▶
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="nai-tree-label"
                           onClick={mo.onSelect}
                           style={{ fontSize: 13.5, color: mo.color, flex: 1 }}
                         >
                           {mo.label}
-                        </span>
+                        </button>
                         <span
                           style={{
                             fontSize: 10.5,
@@ -1173,9 +1262,10 @@ export default function Archive({
                           }}
                         >
                           {mo.days.map((dy) => (
-                            <div
+                            <button
+                              type="button"
                               key={dy.key}
-                              className="nai-row"
+                              className="nai-row nai-day-button"
                               onClick={dy.onSelect}
                               style={{
                                 display: "flex",
@@ -1185,6 +1275,9 @@ export default function Archive({
                                 borderRadius: 6,
                                 cursor: "pointer",
                                 background: dy.bg,
+                                border: 0,
+                                width: "100%",
+                                fontFamily: SANS,
                               }}
                             >
                               <span
@@ -1205,7 +1298,7 @@ export default function Archive({
                               >
                                 {dy.count}
                               </span>
-                            </div>
+                            </button>
                           ))}
                         </div>
                       )}
@@ -1262,8 +1355,18 @@ export default function Archive({
         </div>
       </aside>
 
+      {sidebarOpen && (
+        <button
+          type="button"
+          className="nai-sidebar-scrim"
+          aria-label="Close archive navigation"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
       {/* Main */}
       <main
+        className="nai-main"
         style={{
           flex: 1,
           display: "flex",
@@ -1272,6 +1375,7 @@ export default function Archive({
         }}
       >
         <header
+          className="nai-header"
           style={{
             display: "flex",
             alignItems: "center",
@@ -1283,6 +1387,16 @@ export default function Archive({
             WebkitBackdropFilter: "blur(14px) saturate(125%)",
           }}
         >
+          <button
+            type="button"
+            className="nai-btn nai-menu-button"
+            aria-label="Open archive navigation"
+            aria-controls="archive-sidebar"
+            aria-expanded={sidebarOpen}
+            onClick={() => setSidebarOpen(true)}
+          >
+            <span aria-hidden>☰</span>
+          </button>
           <div style={{ flex: 1, minWidth: 0 }}>
             {view.crumbs.length > 1 && (
               <div
@@ -1327,12 +1441,13 @@ export default function Archive({
                 })}
               </div>
             )}
-            <div
-              style={{ fontFamily: SERIF, fontSize: 26, color: "#efecf9" }}
-            >
+            <div style={{ fontFamily: SERIF, fontSize: 26, color: "#efecf9" }}>
               {view.scopeTitle}
             </div>
-            <div style={{ fontSize: 12.5, color: "#6c6987", marginTop: 2 }}>
+            <div
+              aria-live="polite"
+              style={{ fontSize: 12.5, color: "#6c6987", marginTop: 2 }}
+            >
               {busy > 0
                 ? `Uploading ${busy} image${busy === 1 ? "" : "s"}…`
                 : view.scopeSub}
@@ -1340,6 +1455,8 @@ export default function Archive({
           </div>
           {error && (
             <div
+              className="nai-header-error"
+              role="status"
               style={{
                 maxWidth: 340,
                 fontSize: 12,
@@ -1380,6 +1497,7 @@ export default function Archive({
         </header>
 
         <div
+          className="nai-content"
           style={{
             flex: 1,
             overflowY: "auto",
@@ -1434,7 +1552,9 @@ export default function Archive({
               key={grp.key}
               style={{ marginBottom: 34, animation: "fadeUp .3s ease both" }}
             >
-              <div
+              <button
+                type="button"
+                className="nai-group-button"
                 onClick={grp.onSelect}
                 style={{
                   display: "flex",
@@ -1443,6 +1563,10 @@ export default function Archive({
                   marginBottom: 14,
                   cursor: "pointer",
                   width: "fit-content",
+                  padding: 0,
+                  border: 0,
+                  background: "none",
+                  fontFamily: SANS,
                 }}
               >
                 <h2
@@ -1466,11 +1590,13 @@ export default function Archive({
                 >
                   {grp.countLabel}
                 </span>
-              </div>
+              </button>
               <div
+                className="nai-grid"
                 style={{
                   display: "grid",
-                  gridTemplateColumns: `repeat(${view.gridCols}, 1fr)`,
+                  gridTemplateColumns:
+                    "repeat(auto-fill, minmax(min(180px, 100%), 1fr))",
                   gap: 14,
                 }}
               >
@@ -1479,6 +1605,21 @@ export default function Archive({
                     key={img.id}
                     className={img.pending ? undefined : "nai-fig"}
                     onClick={img.pending ? undefined : img.onOpen}
+                    onKeyDown={
+                      img.pending
+                        ? undefined
+                        : (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              img.onOpen();
+                            }
+                          }
+                    }
+                    role={img.pending ? undefined : "button"}
+                    tabIndex={img.pending ? undefined : 0}
+                    aria-label={
+                      img.pending ? `Uploading ${img.name}` : `Open ${img.name}`
+                    }
                     style={{
                       margin: 0,
                       position: "relative",
@@ -1498,7 +1639,7 @@ export default function Archive({
                       style={{
                         width: "100%",
                         height: "100%",
-                        objectFit: "cover",
+                        objectFit: "contain",
                         display: "block",
                         opacity: img.pending ? 0.55 : 1,
                         transition: "opacity .3s ease",
@@ -1551,6 +1692,7 @@ export default function Archive({
                     )}
                     {view.showPrompts && !img.pending && (
                       <figcaption
+                        className="nai-caption"
                         style={{
                           position: "absolute",
                           left: 0,
@@ -1595,6 +1737,10 @@ export default function Archive({
           }}
         >
           <div
+            ref={addDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="add-images-title"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: "100%",
@@ -1615,6 +1761,7 @@ export default function Archive({
               }}
             >
               <div
+                id="add-images-title"
                 style={{ fontFamily: SERIF, fontSize: 24, color: "#efecf9" }}
               >
                 Add images
@@ -1640,6 +1787,15 @@ export default function Archive({
             </div>
 
             <label
+              role="button"
+              tabIndex={0}
+              aria-label="Choose images to upload"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  e.currentTarget.querySelector("input")?.click();
+                }
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1737,6 +1893,11 @@ export default function Archive({
       {/* Lightbox */}
       {view.lightbox && view.lb && (
         <div
+          ref={lightboxDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="lightbox-title"
+          className="nai-lightbox"
           onClick={() => setLightboxId(null)}
           style={{
             position: "fixed",
@@ -1748,6 +1909,7 @@ export default function Archive({
           }}
         >
           <div
+            className="nai-lightbox-image"
             style={{
               flex: 1,
               display: "flex",
@@ -1771,6 +1933,7 @@ export default function Archive({
             />
           </div>
           <div
+            className="nai-lightbox-panel"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: 320,
@@ -1784,8 +1947,17 @@ export default function Archive({
               overflowY: "auto",
             }}
           >
+            <button
+              type="button"
+              className="nai-btn nai-lightbox-close"
+              onClick={() => setLightboxId(null)}
+              aria-label="Close image details"
+            >
+              ✕
+            </button>
             <div>
               <div
+                id="lightbox-title"
                 style={{
                   fontSize: 11,
                   color: "#5d5a75",
@@ -1821,9 +1993,7 @@ export default function Archive({
               >
                 Uploaded by
               </div>
-              <div
-                style={{ display: "flex", alignItems: "center", gap: 10 }}
-              >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <Avatar
                   name={view.lb.uploader}
                   url={view.lb.uploaderAvatar}
@@ -1952,95 +2122,95 @@ export default function Archive({
               </button>
               {view.lb.owned &&
                 (confirmDelete ? (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                    background: "#1a0f16",
-                    border: "1px solid #3a2030",
-                    borderRadius: 10,
-                    padding: 12,
-                    animation: "modalIn .18s ease both",
-                  }}
-                >
                   <div
                     style={{
-                      fontSize: 12.5,
-                      color: "#e6b7c2",
-                      textAlign: "center",
-                      lineHeight: 1.4,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      background: "#1a0f16",
+                      border: "1px solid #3a2030",
+                      borderRadius: 10,
+                      padding: 12,
+                      animation: "modalIn .18s ease both",
                     }}
                   >
-                    Delete this image permanently?
-                  </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      className="nai-btn"
-                      onClick={() => setConfirmDelete(false)}
-                      disabled={deleting}
+                    <div
                       style={{
-                        flex: 1,
-                        background: "#181824",
-                        border: "1px solid #26263a",
-                        color: "#cfcbe4",
-                        borderRadius: 8,
-                        padding: 10,
-                        fontSize: 13,
-                        fontFamily: SANS,
-                        cursor: deleting ? "default" : "pointer",
-                        opacity: deleting ? 0.6 : 1,
+                        fontSize: 12.5,
+                        color: "#e6b7c2",
+                        textAlign: "center",
+                        lineHeight: 1.4,
                       }}
                     >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={lbConfirmDelete}
-                      disabled={deleting}
-                      style={{
-                        flex: 1,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        gap: 8,
-                        background: "#7a2438",
-                        border: "1px solid #7a2438",
-                        color: "#fff",
-                        borderRadius: 8,
-                        padding: 10,
-                        fontSize: 13,
-                        fontWeight: 500,
-                        fontFamily: SANS,
-                        cursor: deleting ? "default" : "pointer",
-                      }}
-                    >
-                      {deleting ? (
-                        <>
-                          <span className="nai-spinner-sm" /> Deleting…
-                        </>
-                      ) : (
-                        "Delete"
-                      )}
-                    </button>
+                      Delete this image permanently?
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="nai-btn"
+                        onClick={() => setConfirmDelete(false)}
+                        disabled={deleting}
+                        style={{
+                          flex: 1,
+                          background: "#181824",
+                          border: "1px solid #26263a",
+                          color: "#cfcbe4",
+                          borderRadius: 8,
+                          padding: 10,
+                          fontSize: 13,
+                          fontFamily: SANS,
+                          cursor: deleting ? "default" : "pointer",
+                          opacity: deleting ? 0.6 : 1,
+                        }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={lbConfirmDelete}
+                        disabled={deleting}
+                        style={{
+                          flex: 1,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 8,
+                          background: "#7a2438",
+                          border: "1px solid #7a2438",
+                          color: "#fff",
+                          borderRadius: 8,
+                          padding: 10,
+                          fontSize: 13,
+                          fontWeight: 500,
+                          fontFamily: SANS,
+                          cursor: deleting ? "default" : "pointer",
+                        }}
+                      >
+                        {deleting ? (
+                          <>
+                            <span className="nai-spinner-sm" /> Deleting…
+                          </>
+                        ) : (
+                          "Delete"
+                        )}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <button
-                  className="nai-del"
-                  onClick={() => setConfirmDelete(true)}
-                  style={{
-                    background: "#181824",
-                    border: "1px solid #3a2030",
-                    color: "#e07a8b",
-                    borderRadius: 8,
-                    padding: 10,
-                    fontSize: 13,
-                    fontFamily: SANS,
-                    cursor: "pointer",
-                  }}
-                >
-                  Delete
-                </button>
+                ) : (
+                  <button
+                    className="nai-del"
+                    onClick={() => setConfirmDelete(true)}
+                    style={{
+                      background: "#181824",
+                      border: "1px solid #3a2030",
+                      color: "#e07a8b",
+                      borderRadius: 8,
+                      padding: 10,
+                      fontSize: 13,
+                      fontFamily: SANS,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Delete
+                  </button>
                 ))}
             </div>
             <div
