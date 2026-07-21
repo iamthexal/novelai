@@ -43,6 +43,12 @@ const SIGNED_URL_TTL = 60 * 60 * 6;
  * the whole archive.
  */
 const ARCHIVE_PAGE_SIZE = 1000;
+/**
+ * The first page is deliberately small so the newest images — the only ones on
+ * screen at load — render almost immediately. The rest of the archive streams
+ * in behind it at the full page size.
+ */
+const INITIAL_PAGE_SIZE = 120;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -368,6 +374,7 @@ export default function Archive({
     let firstPage = true;
 
     for (;;) {
+      const pageSize = firstPage ? INITIAL_PAGE_SIZE : ARCHIVE_PAGE_SIZE;
       const { data, error } = await supabase
         .from("images")
         .select(
@@ -375,7 +382,7 @@ export default function Archive({
         )
         .order("taken_at", { ascending: false })
         .order("id", { ascending: false })
-        .range(from, from + ARCHIVE_PAGE_SIZE - 1);
+        .range(from, from + pageSize - 1);
       if (generation !== loadGenerationRef.current) return;
       if (error) {
         setError(error.message);
@@ -441,7 +448,7 @@ export default function Archive({
       }
 
       firstPage = false;
-      if (rows.length < ARCHIVE_PAGE_SIZE) break;
+      if (rows.length < pageSize) break;
       from += rows.length;
     }
 
