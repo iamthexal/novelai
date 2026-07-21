@@ -13,6 +13,7 @@ import { createClient } from "@/lib/supabase/client";
 import { pathToScope, scopeToPath } from "@/lib/scope";
 
 /* ---------- Design-time configuration (was DC editor props) ---------- */
+const GRID_COLUMNS = 5; // 2–8
 const SHOW_PROMPT_OVERLAY = true;
 const SORT_NEWEST_FIRST = true;
 
@@ -37,18 +38,6 @@ const MONO = "var(--font-mono), monospace";
 
 /** How long signed image URLs stay valid (seconds). */
 const SIGNED_URL_TTL = 60 * 60 * 6;
-/**
- * PostgREST caps a single response at 1,000 rows, so a plain `select()` silently
- * drops everything past the newest 1,000. Page through with `.range()` to load
- * the whole archive.
- */
-const ARCHIVE_PAGE_SIZE = 1000;
-/**
- * The first page is deliberately small so the newest images — the only ones on
- * screen at load — render almost immediately. The rest of the archive streams
- * in behind it at the full page size.
- */
-const INITIAL_PAGE_SIZE = 120;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -57,10 +46,8 @@ type Item = {
   prompt: string;
   fav: boolean;
   name: string;
-  url: string; // full-resolution original (lightbox / download)
-  thumbUrl: string; // small grid thumbnail, falls back to the full image
+  url: string;
   storagePath: string;
-  thumbPath: string | null; // storage path of the thumbnail, if one exists
   owned: boolean; // uploaded by the current user (can edit/delete)
   uploaderId: string;
   uploader: string; // display name / email
@@ -72,7 +59,6 @@ type ImageRow = {
   id: string;
   user_id: string;
   storage_path: string;
-  thumb_path: string | null;
   name: string;
   prompt: string;
   fav: boolean;
@@ -100,9 +86,9 @@ function buildNaiPrompt(json: unknown): string {
   if (!json || typeof json !== "object") return "";
   const j = json as Record<string, unknown>;
 
-  const caption = (
-    j.v4_prompt as { caption?: Record<string, unknown> } | undefined
-  )?.caption;
+  const caption =
+    (j.v4_prompt as { caption?: Record<string, unknown> } | undefined)
+      ?.caption;
 
   let base = "";
   if (caption && typeof caption.base_caption === "string")
@@ -199,39 +185,6 @@ function splitPromptSegments(prompt: string): PromptSegment[] {
     const m = block.match(/^(Character(?: \d+)?): ([\s\S]*)$/);
     return m ? { label: m[1], text: m[2] } : { label: null, text: block };
   });
-}
-
-/** Longest edge (px) of the grid thumbnail generated in the browser at upload. */
-const THUMB_MAX_EDGE = 512;
-
-/**
- * Downscale an image file to a small WebP thumbnail for the grid. Free-tier
- * Supabase can't transform images server-side, so we do it once at upload.
- * Returns null (caller falls back to the full image) if anything goes wrong.
- */
-async function makeThumbnail(file: File): Promise<Blob | null> {
-  try {
-    if (typeof createImageBitmap !== "function") return null;
-    const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, THUMB_MAX_EDGE / Math.max(bmp.width, bmp.height));
-    const w = Math.max(1, Math.round(bmp.width * scale));
-    const h = Math.max(1, Math.round(bmp.height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      bmp.close?.();
-      return null;
-    }
-    ctx.drawImage(bmp, 0, 0, w, h);
-    bmp.close?.();
-    return await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), "image/webp", 0.82),
-    );
-  } catch {
-    return null;
-  }
 }
 
 /** SHA-256 hex digest of a file's bytes (for duplicate detection). */
@@ -349,12 +302,8 @@ export default function Archive({
   const pathname = usePathname();
   // The current date view is driven by the URL (/, /y/2026, /y/2026/7/15…).
   const scope = pathToScope(pathname.split("/").filter(Boolean)) ?? "all";
-  // Selecting a scope also closes the mobile navigation drawer.
   const go = useCallback(
-    (s: string) => {
-      router.push(scopeToPath(s));
-      setDrawerOpen(false);
-    },
+    (s: string) => router.push(scopeToPath(s)),
     [router],
   );
 
@@ -368,12 +317,8 @@ export default function Archive({
   const [busy, setBusy] = useState(0); // count of in-flight uploads
   const [error, setError] = useState<string | null>(null);
   const [addModal, setAddModal] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false); // mobile nav drawer
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const addDialogRef = useRef<HTMLDivElement | null>(null);
-  const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
-  const lightboxOpen = lightboxId !== null;
 
   // One Supabase client for the component's lifetime.
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -384,126 +329,79 @@ export default function Archive({
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
-  // A newer refresh supersedes any in-flight paged archive load.
-  const loadGenerationRef = useRef(0);
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
-    const generation = ++loadGenerationRef.current;
+    const { data, error } = await supabase
+      .from("images")
+      .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
+      .order("taken_at", { ascending: false });
+    if (error) {
+      setError(error.message);
+      setReady(true);
+      return;
+    }
+    const rows = (data ?? []) as ImageRow[];
+    // Only hash our own images for duplicate detection (dedup is per-user).
+    hashesRef.current = new Set(
+      rows
+        .filter((r) => r.user_id === userId)
+        .map((r) => r.sha256)
+        .filter((h): h is string => !!h),
+    );
 
     // Uploader identities (name / avatar) for attribution.
     const { data: profs } = await supabase
       .from("profiles")
       .select("id, display_name, email, avatar_url");
-    if (generation !== loadGenerationRef.current) return;
     const profById: Record<string, ProfileRow> = {};
     (profs as ProfileRow[] | null)?.forEach((p) => {
       profById[p.id] = p;
     });
 
-    // Page through every row: PostgREST returns at most ARCHIVE_PAGE_SIZE rows
-    // per request, so a single select() would silently drop the oldest images.
-    // The `id` tiebreaker keeps paging stable when many rows share a taken_at.
-    const loadedItems: Item[] = [];
-    const loadedHashes = new Set<string>();
-    let from = 0;
-    let firstPage = true;
-
-    for (;;) {
-      const pageSize = firstPage ? INITIAL_PAGE_SIZE : ARCHIVE_PAGE_SIZE;
-      const { data, error } = await supabase
-        .from("images")
-        .select(
-          "id, user_id, storage_path, thumb_path, name, prompt, fav, taken_at, sha256",
-        )
-        .order("taken_at", { ascending: false })
-        .order("id", { ascending: false })
-        .range(from, from + pageSize - 1);
-      if (generation !== loadGenerationRef.current) return;
-      if (error) {
-        setError(error.message);
-        setReady(true);
-        return;
-      }
-
-      const rows = (data ?? []) as ImageRow[];
-      if (!rows.length) break;
-
-      // Only hash our own images for duplicate detection (dedup is per-user).
-      rows.forEach((r) => {
-        if (r.user_id === userId && r.sha256) loadedHashes.add(r.sha256);
-      });
-      hashesRef.current = new Set(loadedHashes);
-
-      // Sign this page's files — both the full image and its thumbnail (where
-      // one exists). Signing one bounded page at a time keeps the request small
-      // and lets the first page render before later pages arrive.
-      const urlByPath: Record<string, string> = {};
-      const paths: string[] = [];
-      rows.forEach((r) => {
-        paths.push(r.storage_path);
-        if (r.thumb_path) paths.push(r.thumb_path);
-      });
+    // Resolve a signed URL for each stored file.
+    const urlByPath: Record<string, string> = {};
+    if (rows.length) {
       const { data: signed } = await supabase.storage
         .from("images")
-        .createSignedUrls(paths, SIGNED_URL_TTL);
-      if (generation !== loadGenerationRef.current) return;
+        .createSignedUrls(
+          rows.map((r) => r.storage_path),
+          SIGNED_URL_TTL,
+        );
       signed?.forEach((s) => {
         if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
       });
-
-      rows.forEach((r) => {
-        const p = profById[r.user_id];
-        const url = urlByPath[r.storage_path] ?? "";
-        loadedItems.push({
-          id: r.id,
-          ts: Date.parse(r.taken_at),
-          prompt: r.prompt,
-          fav: r.fav,
-          name: r.name,
-          url,
-          thumbUrl: (r.thumb_path && urlByPath[r.thumb_path]) || url,
-          storagePath: r.storage_path,
-          thumbPath: r.thumb_path,
-          owned: r.user_id === userId,
-          uploaderId: r.user_id,
-          uploader: p?.display_name || p?.email || "Unknown",
-          uploaderAvatar: p?.avatar_url ?? null,
-        });
-      });
-
-      // Render what we have so far, keeping any still-uploading tiles.
-      const loadedIds = new Set(loadedItems.map((it) => it.id));
-      setItems((prev) => {
-        const pending = prev.filter(
-          (it) => it.pending && !loadedIds.has(it.id),
-        );
-        return [...pending, ...loadedItems].sort((a, b) => b.ts - a.ts);
-      });
-      setReady(true);
-
-      if (firstPage && loadedItems.length) {
-        const d = new Date(loadedItems[0].ts);
-        const yk = "y" + d.getFullYear();
-        const mk = "m" + d.getFullYear() + "-" + d.getMonth();
-        setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
-      }
-
-      firstPage = false;
-      if (rows.length < pageSize) break;
-      from += rows.length;
     }
 
-    if (generation !== loadGenerationRef.current) return;
-    // The archive is now empty of real rows — clear everything but pending tiles.
-    if (firstPage) {
-      setItems((prev) => prev.filter((it) => it.pending));
-      setReady(true);
-    }
-    // Every saved item now has a real signed URL; release the local previews.
+    const next: Item[] = rows.map((r) => {
+      const p = profById[r.user_id];
+      return {
+        id: r.id,
+        ts: Date.parse(r.taken_at),
+        prompt: r.prompt,
+        fav: r.fav,
+        name: r.name,
+        url: urlByPath[r.storage_path] ?? "",
+        storagePath: r.storage_path,
+        owned: r.user_id === userId,
+        uploaderId: r.user_id,
+        uploader: p?.display_name || p?.email || "Unknown",
+        uploaderAvatar: p?.avatar_url ?? null,
+      };
+    });
+    next.sort((a, b) => b.ts - a.ts);
+    setItems(next);
+    setReady(true);
+    // Every item now has a real signed URL; release the local previews.
     if (pendingUrlsRef.current.length) {
       pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       pendingUrlsRef.current = [];
+    }
+    if (next.length) {
+      const d = new Date(next[0].ts);
+      const yk = "y" + d.getFullYear();
+      const mk = "m" + d.getFullYear() + "-" + d.getMonth();
+      setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
     }
   }, [supabase, userId]);
 
@@ -520,7 +418,6 @@ export default function Archive({
         id: string;
         url: string;
         path: string;
-        thumbPath: string;
         hash: string | null;
       }[] = [];
       for (const f of files) {
@@ -537,14 +434,7 @@ export default function Archive({
         const url = URL.createObjectURL(f);
         pendingUrlsRef.current.push(url);
         const ext = (f.name.split(".").pop() || "png").toLowerCase();
-        jobs.push({
-          file: f,
-          id,
-          url,
-          path: `${userId}/${id}.${ext}`,
-          thumbPath: `${userId}/${id}.thumb.webp`,
-          hash,
-        });
+        jobs.push({ file: f, id, url, path: `${userId}/${id}.${ext}`, hash });
       }
 
       if (dupes) {
@@ -564,9 +454,7 @@ export default function Archive({
         fav: false,
         name: j.file.name,
         url: j.url,
-        thumbUrl: j.url,
         storagePath: j.path,
-        thumbPath: null,
         owned: true,
         uploaderId: userId,
         uploader: "You",
@@ -596,34 +484,17 @@ export default function Archive({
             });
           if (up.error) throw up.error;
 
-          // Best-effort grid thumbnail: the tile falls back to the full image
-          // if generation or upload fails, so never let it block the save.
-          let thumbPath: string | null = null;
-          const thumb = await makeThumbnail(j.file);
-          if (thumb) {
-            const tup = await supabase.storage
-              .from("images")
-              .upload(j.thumbPath, thumb, {
-                contentType: "image/webp",
-                upsert: true,
-              });
-            if (!tup.error) thumbPath = j.thumbPath;
-          }
-
           const ins = await supabase.from("images").insert({
             id: j.id,
             storage_path: j.path,
-            thumb_path: thumbPath,
             name: j.file.name,
             prompt: prompt || "",
             sha256: j.hash,
             taken_at: new Date(j.file.lastModified || Date.now()).toISOString(),
           });
           if (ins.error) {
-            // Roll back the orphaned upload(s) if the row insert failed.
-            await supabase.storage
-              .from("images")
-              .remove(thumbPath ? [j.path, thumbPath] : [j.path]);
+            // Roll back the orphaned upload if the row insert failed.
+            await supabase.storage.from("images").remove([j.path]);
             // 23505 = unique violation: a duplicate slipped through a race.
             if ((ins.error as { code?: string }).code === "23505") {
               setItems((prev) => prev.filter((it) => it.id !== j.id));
@@ -667,10 +538,7 @@ export default function Archive({
       setItems((prev) =>
         prev.map((it) => (it.id === id ? { ...it, ...patch } : it)),
       );
-      const { error } = await supabase
-        .from("images")
-        .update(patch)
-        .eq("id", id);
+      const { error } = await supabase.from("images").update(patch).eq("id", id);
       if (error) {
         setError(error.message);
         loadAll();
@@ -685,11 +553,7 @@ export default function Archive({
     async (id: string): Promise<boolean> => {
       const it = items.find((i) => i.id === id);
       if (it) {
-        await supabase.storage
-          .from("images")
-          .remove(
-            it.thumbPath ? [it.storagePath, it.thumbPath] : [it.storagePath],
-          );
+        await supabase.storage.from("images").remove([it.storagePath]);
       }
       const { error } = await supabase.from("images").delete().eq("id", id);
       if (error) {
@@ -739,6 +603,10 @@ export default function Archive({
   useEffect(() => {
     if (!lightboxId) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightboxId(null);
+        return;
+      }
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         const flat = filterItems(items, search, favOnly, scope);
         const idx = flat.findIndex((it) => it.id === lightboxId);
@@ -750,71 +618,15 @@ export default function Archive({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxId, items, search, favOnly, scope]);
 
-  // Keep keyboard focus inside whichever modal is open, close it with Escape,
-  // and restore focus to the control that opened it.
-  useEffect(() => {
-    const dialog = addModal
-      ? addDialogRef.current
-      : lightboxOpen
-        ? lightboxDialogRef.current
-        : null;
-    if (!dialog) return;
-
-    const previous = document.activeElement as HTMLElement | null;
-    const focusable = () =>
-      Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-    focusable()[0]?.focus();
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (addModal) setAddModal(false);
-        else setLightboxId(null);
-        return;
-      }
-      if (e.key !== "Tab") return;
-      const controls = focusable();
-      if (!controls.length) return;
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      previous?.focus();
-    };
-  }, [addModal, lightboxOpen]);
-
   // Reset the delete-confirmation whenever the open image changes / closes.
   useEffect(() => {
     setConfirmDelete(false);
     setDeleting(false);
   }, [lightboxId]);
 
-  // Escape closes the mobile navigation drawer.
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawerOpen(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [drawerOpen]);
-
   /* ---------- Derived view model (ported from renderVals) ---------- */
   const view = useMemo(() => {
+    const cols = GRID_COLUMNS;
     const newestFirst = SORT_NEWEST_FIRST;
     const all = items;
     const flat = filterItems(all, search, favOnly, scope).slice();
@@ -826,10 +638,7 @@ export default function Archive({
     // Sidebar tree from ALL items
     const treeMap: Record<
       number,
-      {
-        count: number;
-        months: Record<number, { count: number; days: Record<number, number> }>;
-      }
+      { count: number; months: Record<number, { count: number; days: Record<number, number> }> }
     > = {};
     all.forEach((it) => {
       const d = new Date(it.ts);
@@ -881,7 +690,8 @@ export default function Archive({
               chev: expanded[mek] ? "rotate(90deg)" : "none",
               color: sel === mk ? "#b3a1ff" : "#c3bfd8",
               days,
-              onToggle: () => setExpanded((st) => ({ ...st, [mek]: !st[mek] })),
+              onToggle: () =>
+                setExpanded((st) => ({ ...st, [mek]: !st[mek] })),
               onSelect: (e: React.MouseEvent) => {
                 e.stopPropagation();
                 go(mk);
@@ -940,7 +750,7 @@ export default function Archive({
         });
       gmap.get(key)!.images.push({
         id: it.id,
-        url: it.thumbUrl, // grid tiles load the lightweight thumbnail
+        url: it.url,
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
@@ -1047,6 +857,7 @@ export default function Archive({
       favColor: favOnly ? "#ffd166" : "#8b88a0",
       tree,
       groups,
+      gridCols: cols,
       showPrompts: SHOW_PROMPT_OVERLAY,
       scopeTitle,
       scopeSub,
@@ -1161,20 +972,9 @@ export default function Archive({
   };
 
   return (
-    <div className="nai-shell" style={S.root}>
-      {/* Mobile drawer backdrop (hidden on desktop via CSS) */}
-      {drawerOpen && (
-        <div
-          className="nai-drawer-backdrop"
-          onClick={() => setDrawerOpen(false)}
-        />
-      )}
-
+    <div style={S.root}>
       {/* Sidebar */}
-      <aside
-        className={"nai-aside" + (drawerOpen ? " open" : "")}
-        style={S.aside}
-      >
+      <aside style={S.aside}>
         <div
           style={{
             padding: "22px 20px 16px",
@@ -1464,7 +1264,6 @@ export default function Archive({
 
       {/* Main */}
       <main
-        className="nai-main"
         style={{
           flex: 1,
           display: "flex",
@@ -1473,7 +1272,6 @@ export default function Archive({
         }}
       >
         <header
-          className="nai-header"
           style={{
             display: "flex",
             alignItems: "center",
@@ -1485,31 +1283,9 @@ export default function Archive({
             WebkitBackdropFilter: "blur(14px) saturate(125%)",
           }}
         >
-          <button
-            type="button"
-            className="nai-hamburger nai-btn"
-            onClick={() => setDrawerOpen(true)}
-            aria-label="Open navigation"
-            style={{
-              width: 40,
-              height: 40,
-              flexShrink: 0,
-              alignItems: "center",
-              justifyContent: "center",
-              background: "#181824",
-              border: "1px solid #26263a",
-              color: "#cfcbe4",
-              borderRadius: 9,
-              fontSize: 16,
-              cursor: "pointer",
-            }}
-          >
-            ☰
-          </button>
           <div style={{ flex: 1, minWidth: 0 }}>
             {view.crumbs.length > 1 && (
               <div
-                className="nai-crumbs"
                 style={{
                   display: "flex",
                   alignItems: "center",
@@ -1552,15 +1328,11 @@ export default function Archive({
               </div>
             )}
             <div
-              className="nai-scope-title"
               style={{ fontFamily: SERIF, fontSize: 26, color: "#efecf9" }}
             >
               {view.scopeTitle}
             </div>
-            <div
-              aria-live="polite"
-              style={{ fontSize: 12.5, color: "#6c6987", marginTop: 2 }}
-            >
+            <div style={{ fontSize: 12.5, color: "#6c6987", marginTop: 2 }}>
               {busy > 0
                 ? `Uploading ${busy} image${busy === 1 ? "" : "s"}…`
                 : view.scopeSub}
@@ -1568,8 +1340,6 @@ export default function Archive({
           </div>
           {error && (
             <div
-              className="nai-header-error"
-              role="status"
               style={{
                 maxWidth: 340,
                 fontSize: 12,
@@ -1605,13 +1375,11 @@ export default function Archive({
               cursor: "pointer",
             }}
           >
-            <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span>
-            <span className="nai-addlabel">Add images</span>
+            <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span> Add images
           </button>
         </header>
 
         <div
-          className="nai-content"
           style={{
             flex: 1,
             overflowY: "auto",
@@ -1666,9 +1434,7 @@ export default function Archive({
               key={grp.key}
               style={{ marginBottom: 34, animation: "fadeUp .3s ease both" }}
             >
-              <button
-                type="button"
-                className="nai-group-button"
+              <div
                 onClick={grp.onSelect}
                 style={{
                   display: "flex",
@@ -1677,10 +1443,6 @@ export default function Archive({
                   marginBottom: 14,
                   cursor: "pointer",
                   width: "fit-content",
-                  padding: 0,
-                  border: 0,
-                  background: "none",
-                  fontFamily: SANS,
                 }}
               >
                 <h2
@@ -1704,13 +1466,11 @@ export default function Archive({
                 >
                   {grp.countLabel}
                 </span>
-              </button>
+              </div>
               <div
-                className="nai-grid"
                 style={{
                   display: "grid",
-                  gridTemplateColumns:
-                    "repeat(auto-fill, minmax(min(180px, 100%), 1fr))",
+                  gridTemplateColumns: `repeat(${view.gridCols}, 1fr)`,
                   gap: 14,
                 }}
               >
@@ -1719,21 +1479,6 @@ export default function Archive({
                     key={img.id}
                     className={img.pending ? undefined : "nai-fig"}
                     onClick={img.pending ? undefined : img.onOpen}
-                    onKeyDown={
-                      img.pending
-                        ? undefined
-                        : (e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              img.onOpen();
-                            }
-                          }
-                    }
-                    role={img.pending ? undefined : "button"}
-                    tabIndex={img.pending ? undefined : 0}
-                    aria-label={
-                      img.pending ? `Uploading ${img.name}` : `Open ${img.name}`
-                    }
                     style={{
                       margin: 0,
                       position: "relative",
@@ -1850,10 +1595,6 @@ export default function Archive({
           }}
         >
           <div
-            ref={addDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="add-images-title"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: "100%",
@@ -1874,7 +1615,6 @@ export default function Archive({
               }}
             >
               <div
-                id="add-images-title"
                 style={{ fontFamily: SERIF, fontSize: 24, color: "#efecf9" }}
               >
                 Add images
@@ -1900,15 +1640,6 @@ export default function Archive({
             </div>
 
             <label
-              role="button"
-              tabIndex={0}
-              aria-label="Choose images to upload"
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  e.currentTarget.querySelector("input")?.click();
-                }
-              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -2006,11 +1737,6 @@ export default function Archive({
       {/* Lightbox */}
       {view.lightbox && view.lb && (
         <div
-          ref={lightboxDialogRef}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="lightbox-title"
-          className="nai-lightbox"
           onClick={() => setLightboxId(null)}
           style={{
             position: "fixed",
@@ -2022,7 +1748,6 @@ export default function Archive({
           }}
         >
           <div
-            className="nai-lightbox-image"
             style={{
               flex: 1,
               display: "flex",
@@ -2046,7 +1771,6 @@ export default function Archive({
             />
           </div>
           <div
-            className="nai-lightbox-panel"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: 320,
@@ -2060,17 +1784,8 @@ export default function Archive({
               overflowY: "auto",
             }}
           >
-            <button
-              type="button"
-              className="nai-btn nai-lightbox-close"
-              onClick={() => setLightboxId(null)}
-              aria-label="Close image details"
-            >
-              ✕
-            </button>
             <div>
               <div
-                id="lightbox-title"
                 style={{
                   fontSize: 11,
                   color: "#5d5a75",
@@ -2106,7 +1821,9 @@ export default function Archive({
               >
                 Uploaded by
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div
+                style={{ display: "flex", alignItems: "center", gap: 10 }}
+              >
                 <Avatar
                   name={view.lb.uploader}
                   url={view.lb.uploaderAvatar}
@@ -2235,95 +1952,95 @@ export default function Archive({
               </button>
               {view.lb.owned &&
                 (confirmDelete ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    background: "#1a0f16",
+                    border: "1px solid #3a2030",
+                    borderRadius: 10,
+                    padding: 12,
+                    animation: "modalIn .18s ease both",
+                  }}
+                >
                   <div
                     style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      background: "#1a0f16",
-                      border: "1px solid #3a2030",
-                      borderRadius: 10,
-                      padding: 12,
-                      animation: "modalIn .18s ease both",
+                      fontSize: 12.5,
+                      color: "#e6b7c2",
+                      textAlign: "center",
+                      lineHeight: 1.4,
                     }}
                   >
-                    <div
+                    Delete this image permanently?
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="nai-btn"
+                      onClick={() => setConfirmDelete(false)}
+                      disabled={deleting}
                       style={{
-                        fontSize: 12.5,
-                        color: "#e6b7c2",
-                        textAlign: "center",
-                        lineHeight: 1.4,
+                        flex: 1,
+                        background: "#181824",
+                        border: "1px solid #26263a",
+                        color: "#cfcbe4",
+                        borderRadius: 8,
+                        padding: 10,
+                        fontSize: 13,
+                        fontFamily: SANS,
+                        cursor: deleting ? "default" : "pointer",
+                        opacity: deleting ? 0.6 : 1,
                       }}
                     >
-                      Delete this image permanently?
-                    </div>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button
-                        className="nai-btn"
-                        onClick={() => setConfirmDelete(false)}
-                        disabled={deleting}
-                        style={{
-                          flex: 1,
-                          background: "#181824",
-                          border: "1px solid #26263a",
-                          color: "#cfcbe4",
-                          borderRadius: 8,
-                          padding: 10,
-                          fontSize: 13,
-                          fontFamily: SANS,
-                          cursor: deleting ? "default" : "pointer",
-                          opacity: deleting ? 0.6 : 1,
-                        }}
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        onClick={lbConfirmDelete}
-                        disabled={deleting}
-                        style={{
-                          flex: 1,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: 8,
-                          background: "#7a2438",
-                          border: "1px solid #7a2438",
-                          color: "#fff",
-                          borderRadius: 8,
-                          padding: 10,
-                          fontSize: 13,
-                          fontWeight: 500,
-                          fontFamily: SANS,
-                          cursor: deleting ? "default" : "pointer",
-                        }}
-                      >
-                        {deleting ? (
-                          <>
-                            <span className="nai-spinner-sm" /> Deleting…
-                          </>
-                        ) : (
-                          "Delete"
-                        )}
-                      </button>
-                    </div>
+                      Cancel
+                    </button>
+                    <button
+                      onClick={lbConfirmDelete}
+                      disabled={deleting}
+                      style={{
+                        flex: 1,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 8,
+                        background: "#7a2438",
+                        border: "1px solid #7a2438",
+                        color: "#fff",
+                        borderRadius: 8,
+                        padding: 10,
+                        fontSize: 13,
+                        fontWeight: 500,
+                        fontFamily: SANS,
+                        cursor: deleting ? "default" : "pointer",
+                      }}
+                    >
+                      {deleting ? (
+                        <>
+                          <span className="nai-spinner-sm" /> Deleting…
+                        </>
+                      ) : (
+                        "Delete"
+                      )}
+                    </button>
                   </div>
-                ) : (
-                  <button
-                    className="nai-del"
-                    onClick={() => setConfirmDelete(true)}
-                    style={{
-                      background: "#181824",
-                      border: "1px solid #3a2030",
-                      color: "#e07a8b",
-                      borderRadius: 8,
-                      padding: 10,
-                      fontSize: 13,
-                      fontFamily: SANS,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Delete
-                  </button>
+                </div>
+              ) : (
+                <button
+                  className="nai-del"
+                  onClick={() => setConfirmDelete(true)}
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #3a2030",
+                    color: "#e07a8b",
+                    borderRadius: 8,
+                    padding: 10,
+                    fontSize: 13,
+                    fontFamily: SANS,
+                    cursor: "pointer",
+                  }}
+                >
+                  Delete
+                </button>
                 ))}
             </div>
             <div
