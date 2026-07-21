@@ -37,13 +37,6 @@ const MONO = "var(--font-mono), monospace";
 
 /** How long signed image URLs stay valid (seconds). */
 const SIGNED_URL_TTL = 60 * 60 * 6;
-/** First page is intentionally small so the gallery becomes interactive fast. */
-const INITIAL_ROWS_PER_REQUEST = 250;
-/** PostgREST's default maximum rows per response. */
-const ROWS_PER_REQUEST = 1000;
-/** Keep the initial DOM small even when the archive contains thousands. */
-const INITIAL_VISIBLE_IMAGES = 200;
-const VISIBLE_IMAGES_STEP = 200;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -317,7 +310,6 @@ export default function Archive({
   const [dragging, setDragging] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
-  const [loadingArchive, setLoadingArchive] = useState(false);
   const [busy, setBusy] = useState(0); // count of in-flight uploads
   const [error, setError] = useState<string | null>(null);
   const [addModal, setAddModal] = useState(false);
@@ -326,13 +318,6 @@ export default function Archive({
   const addDialogRef = useRef<HTMLDivElement | null>(null);
   const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
   const lightboxOpen = lightboxId !== null;
-  const viewKey = `${scope}\u0000${search}\u0000${favOnly}`;
-  const [renderWindow, setRenderWindow] = useState({
-    key: viewKey,
-    limit: INITIAL_VISIBLE_IMAGES,
-  });
-  const visibleLimit =
-    renderWindow.key === viewKey ? renderWindow.limit : INITIAL_VISIBLE_IMAGES;
 
   // One Supabase client for the component's lifetime.
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -343,146 +328,81 @@ export default function Archive({
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
-  // Invalidates an older progressive load when a newer refresh starts.
-  const loadGenerationRef = useRef(0);
 
   /* ---------- Supabase data layer ---------- */
-  const loadAll = useCallback(
-    async (releasePreviews = false) => {
-      const generation = ++loadGenerationRef.current;
-      setLoadingArchive(true);
+  const loadAll = useCallback(async () => {
+    const { data, error } = await supabase
+      .from("images")
+      .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
+      .order("taken_at", { ascending: false });
+    if (error) {
+      setError(error.message);
+      setReady(true);
+      return;
+    }
+    const rows = (data ?? []) as ImageRow[];
+    // Only hash our own images for duplicate detection (dedup is per-user).
+    hashesRef.current = new Set(
+      rows
+        .filter((r) => r.user_id === userId)
+        .map((r) => r.sha256)
+        .filter((h): h is string => !!h),
+    );
 
-      const profById: Record<string, ProfileRow> = {};
-      const profilesPromise = Promise.resolve(
-        supabase.from("profiles").select("id, display_name, email, avatar_url"),
-      );
-      const accumulatedRows: ImageRow[] = [];
-      const accumulatedItems: Item[] = [];
-      let from = 0;
-      let requestSize = INITIAL_ROWS_PER_REQUEST;
-      let firstBatch = true;
+    // Uploader identities (name / avatar) for attribution.
+    const { data: profs } = await supabase
+      .from("profiles")
+      .select("id, display_name, email, avatar_url");
+    const profById: Record<string, ProfileRow> = {};
+    (profs as ProfileRow[] | null)?.forEach((p) => {
+      profById[p.id] = p;
+    });
 
-      try {
-        for (;;) {
-          const { data, error } = await supabase
-            .from("images")
-            .select(
-              "id, user_id, storage_path, name, prompt, fav, taken_at, sha256",
-            )
-            .order("taken_at", { ascending: false })
-            .order("id", { ascending: false })
-            .range(from, from + requestSize - 1);
+    // Resolve a signed URL for each stored file.
+    const urlByPath: Record<string, string> = {};
+    if (rows.length) {
+      const { data: signed } = await supabase.storage
+        .from("images")
+        .createSignedUrls(
+          rows.map((r) => r.storage_path),
+          SIGNED_URL_TTL,
+        );
+      signed?.forEach((s) => {
+        if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
+      });
+    }
 
-          if (generation !== loadGenerationRef.current) return;
-          if (error) {
-            setError(error.message);
-            setReady(true);
-            return;
-          }
-
-          if (firstBatch) {
-            const { data: profs, error: profilesError } = await profilesPromise;
-            if (generation !== loadGenerationRef.current) return;
-            if (profilesError) setError(profilesError.message);
-            (profs as ProfileRow[] | null)?.forEach((p) => {
-              profById[p.id] = p;
-            });
-          }
-
-          const batch = (data ?? []) as ImageRow[];
-          if (!batch.length) {
-            if (from === 0) {
-              setItems((prev) => prev.filter((item) => item.pending));
-              setReady(true);
-            }
-            break;
-          }
-
-          accumulatedRows.push(...batch);
-          hashesRef.current = new Set(
-            accumulatedRows
-              .filter((row) => row.user_id === userId)
-              .map((row) => row.sha256)
-              .filter((hash): hash is string => !!hash),
-          );
-
-          const urlByPath: Record<string, string> = {};
-          const { data: signed, error: signedError } = await supabase.storage
-            .from("images")
-            .createSignedUrls(
-              batch.map((row) => row.storage_path),
-              SIGNED_URL_TTL,
-            );
-
-          if (generation !== loadGenerationRef.current) return;
-          if (signedError) {
-            setError(
-              "Some image previews could not be loaded: " + signedError.message,
-            );
-          }
-          signed?.forEach((entry) => {
-            if (entry.path && entry.signedUrl) {
-              urlByPath[entry.path] = entry.signedUrl;
-            }
-          });
-
-          batch.forEach((row) => {
-            const profile = profById[row.user_id];
-            accumulatedItems.push({
-              id: row.id,
-              ts: Date.parse(row.taken_at),
-              prompt: row.prompt,
-              fav: row.fav,
-              name: row.name,
-              url: urlByPath[row.storage_path] ?? "",
-              storagePath: row.storage_path,
-              owned: row.user_id === userId,
-              uploaderId: row.user_id,
-              uploader: profile?.display_name || profile?.email || "Unknown",
-              uploaderAvatar: profile?.avatar_url ?? null,
-            });
-          });
-
-          const loadedIds = new Set(accumulatedItems.map((item) => item.id));
-          setItems((prev) => {
-            const pending = prev.filter(
-              (item) => item.pending && !loadedIds.has(item.id),
-            );
-            return [...pending, ...accumulatedItems].sort(
-              (a, b) => b.ts - a.ts,
-            );
-          });
-          setReady(true);
-
-          if (firstBatch && accumulatedItems.length) {
-            const date = new Date(accumulatedItems[0].ts);
-            const yearKey = "y" + date.getFullYear();
-            const monthKey = "m" + date.getFullYear() + "-" + date.getMonth();
-            setExpanded((prev) => ({
-              ...prev,
-              [yearKey]: true,
-              [monthKey]: true,
-            }));
-          }
-
-          if (batch.length < requestSize) break;
-          from += batch.length;
-          requestSize = ROWS_PER_REQUEST;
-          firstBatch = false;
-        }
-
-        if (releasePreviews && pendingUrlsRef.current.length) {
-          pendingUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-          pendingUrlsRef.current = [];
-        }
-      } finally {
-        if (generation === loadGenerationRef.current) {
-          setLoadingArchive(false);
-        }
-      }
-    },
-    [supabase, userId],
-  );
+    const next: Item[] = rows.map((r) => {
+      const p = profById[r.user_id];
+      return {
+        id: r.id,
+        ts: Date.parse(r.taken_at),
+        prompt: r.prompt,
+        fav: r.fav,
+        name: r.name,
+        url: urlByPath[r.storage_path] ?? "",
+        storagePath: r.storage_path,
+        owned: r.user_id === userId,
+        uploaderId: r.user_id,
+        uploader: p?.display_name || p?.email || "Unknown",
+        uploaderAvatar: p?.avatar_url ?? null,
+      };
+    });
+    next.sort((a, b) => b.ts - a.ts);
+    setItems(next);
+    setReady(true);
+    // Every item now has a real signed URL; release the local previews.
+    if (pendingUrlsRef.current.length) {
+      pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      pendingUrlsRef.current = [];
+    }
+    if (next.length) {
+      const d = new Date(next[0].ts);
+      const yk = "y" + d.getFullYear();
+      const mk = "m" + d.getFullYear() + "-" + d.getMonth();
+      setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
+    }
+  }, [supabase, userId]);
 
   const addFiles = useCallback(
     async (files: File[]) => {
@@ -606,7 +526,7 @@ export default function Archive({
       }
 
       // Reconcile with the server (swaps previews for signed URLs).
-      await loadAll(true);
+      await loadAll();
     },
     [supabase, userId, loadAll],
   );
@@ -650,7 +570,7 @@ export default function Archive({
 
   /* ---------- Mount: load images, wire drag & drop ---------- */
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => void loadAll(), 0);
+    loadAll();
 
     const onDrag = (e: DragEvent) => {
       e.preventDefault();
@@ -672,8 +592,6 @@ export default function Archive({
 
     const pendingUrls = pendingUrlsRef;
     return () => {
-      window.clearTimeout(initialLoad);
-      loadGenerationRef.current += 1;
       window.removeEventListener("dragenter", onDrag);
       window.removeEventListener("dragover", onDrag);
       window.removeEventListener("dragleave", onDrag);
@@ -755,9 +673,8 @@ export default function Archive({
   const view = useMemo(() => {
     const newestFirst = SORT_NEWEST_FIRST;
     const all = items;
-    const filtered = filterItems(all, search, favOnly, scope).slice();
-    if (!newestFirst) filtered.reverse();
-    const flat = filtered.slice(0, visibleLimit);
+    const flat = filterItems(all, search, favOnly, scope).slice();
+    if (!newestFirst) flat.reverse();
 
     // Show per-tile uploader avatars only when the gallery has more than one.
     const multiUploader = new Set(all.map((i) => i.uploaderId)).size > 1;
@@ -845,15 +762,7 @@ export default function Archive({
         };
       });
 
-    // Day groups from the bounded render window. Counts still reflect every
-    // matching row, so limiting DOM nodes never makes the labels misleading.
-    const groupTotals = new Map<string, number>();
-    filtered.forEach((item) => {
-      const date = new Date(item.ts);
-      const key =
-        date.getFullYear() + "-" + date.getMonth() + "-" + date.getDate();
-      groupTotals.set(key, (groupTotals.get(key) ?? 0) + 1);
-    });
+    // Day groups from filtered items
     const gmap = new Map<
       string,
       {
@@ -900,10 +809,8 @@ export default function Archive({
     });
     const groups = Array.from(gmap.values()).map((g) => ({
       ...g,
-      countLabel: (() => {
-        const count = groupTotals.get(g.key) ?? g.images.length;
-        return count + (count === 1 ? " image" : " images");
-      })(),
+      countLabel:
+        g.images.length + (g.images.length === 1 ? " image" : " images"),
       onSelect: () => {
         const d = new Date(g.ts);
         go("d|" + d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate());
@@ -912,8 +819,7 @@ export default function Archive({
 
     // Scope title
     let scopeTitle = "All images";
-    let scopeSub =
-      filtered.length + (filtered.length === 1 ? " image" : " images");
+    let scopeSub = flat.length + (flat.length === 1 ? " image" : " images");
     if (sel !== "all") {
       const [kind, key] = sel.split("|");
       if (kind === "y") scopeTitle = key;
@@ -1001,10 +907,7 @@ export default function Archive({
       scopeTitle,
       scopeSub,
       crumbs,
-      hasMore: flat.length < filtered.length,
-      remainingCount: Math.max(0, filtered.length - flat.length),
-      shownCount: flat.length,
-      isEmpty: ready && filtered.length === 0,
+      isEmpty: ready && flat.length === 0,
       emptyTitle: all.length === 0 ? "No images yet" : "Nothing matches",
       emptyBody:
         all.length === 0
@@ -1024,7 +927,6 @@ export default function Archive({
     lightboxId,
     ready,
     go,
-    visibleLimit,
   ]);
 
   // On a deep link (e.g. /y/2026/7/15) expand the tree down to that scope.
@@ -1092,13 +994,6 @@ export default function Archive({
       setDeleting(false);
       setConfirmDelete(false);
     }
-  };
-
-  const showMoreImages = () => {
-    setRenderWindow({
-      key: viewKey,
-      limit: visibleLimit + VISIBLE_IMAGES_STEP,
-    });
   };
 
   /* ---------- Styles ---------- */
@@ -1488,9 +1383,7 @@ export default function Archive({
             >
               {busy > 0
                 ? `Uploading ${busy} image${busy === 1 ? "" : "s"}…`
-                : loadingArchive
-                  ? `${view.scopeSub} · loading older images…`
-                  : view.scopeSub}
+                : view.scopeSub}
             </div>
           </div>
           {error && (
@@ -1755,41 +1648,6 @@ export default function Archive({
               </div>
             </section>
           ))}
-
-          {view.hasMore && (
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: 8,
-                padding: "8px 0 20px",
-              }}
-            >
-              <button
-                type="button"
-                className="nai-btn"
-                onClick={showMoreImages}
-                style={{
-                  background: "#181824",
-                  border: "1px solid #26263a",
-                  color: "#cfcbe4",
-                  borderRadius: 8,
-                  padding: "10px 18px",
-                  fontSize: 13,
-                  fontFamily: SANS,
-                  cursor: "pointer",
-                }}
-              >
-                Load {Math.min(VISIBLE_IMAGES_STEP, view.remainingCount)} more
-                images
-              </button>
-              <span style={{ fontSize: 11.5, color: "#5d5a75" }}>
-                Showing {view.shownCount} of{" "}
-                {view.shownCount + view.remainingCount}
-              </span>
-            </div>
-          )}
         </div>
       </main>
 
