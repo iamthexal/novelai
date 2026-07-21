@@ -43,6 +43,12 @@ const SIGNED_URL_TTL = 60 * 60 * 6;
  * the whole archive.
  */
 const ARCHIVE_PAGE_SIZE = 1000;
+/**
+ * The first page is deliberately small so the newest images — the only ones on
+ * screen at load — render almost immediately. The rest of the archive streams
+ * in behind it at the full page size.
+ */
+const INITIAL_PAGE_SIZE = 120;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -51,8 +57,10 @@ type Item = {
   prompt: string;
   fav: boolean;
   name: string;
-  url: string;
+  url: string; // full-resolution original (lightbox / download)
+  thumbUrl: string; // small grid thumbnail, falls back to the full image
   storagePath: string;
+  thumbPath: string | null; // storage path of the thumbnail, if one exists
   owned: boolean; // uploaded by the current user (can edit/delete)
   uploaderId: string;
   uploader: string; // display name / email
@@ -64,6 +72,7 @@ type ImageRow = {
   id: string;
   user_id: string;
   storage_path: string;
+  thumb_path: string | null;
   name: string;
   prompt: string;
   fav: boolean;
@@ -190,6 +199,39 @@ function splitPromptSegments(prompt: string): PromptSegment[] {
     const m = block.match(/^(Character(?: \d+)?): ([\s\S]*)$/);
     return m ? { label: m[1], text: m[2] } : { label: null, text: block };
   });
+}
+
+/** Longest edge (px) of the grid thumbnail generated in the browser at upload. */
+const THUMB_MAX_EDGE = 512;
+
+/**
+ * Downscale an image file to a small WebP thumbnail for the grid. Free-tier
+ * Supabase can't transform images server-side, so we do it once at upload.
+ * Returns null (caller falls back to the full image) if anything goes wrong.
+ */
+async function makeThumbnail(file: File): Promise<Blob | null> {
+  try {
+    if (typeof createImageBitmap !== "function") return null;
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, THUMB_MAX_EDGE / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bmp.close?.();
+      return null;
+    }
+    ctx.drawImage(bmp, 0, 0, w, h);
+    bmp.close?.();
+    return await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), "image/webp", 0.82),
+    );
+  } catch {
+    return null;
+  }
 }
 
 /** SHA-256 hex digest of a file's bytes (for duplicate detection). */
@@ -368,14 +410,15 @@ export default function Archive({
     let firstPage = true;
 
     for (;;) {
+      const pageSize = firstPage ? INITIAL_PAGE_SIZE : ARCHIVE_PAGE_SIZE;
       const { data, error } = await supabase
         .from("images")
         .select(
-          "id, user_id, storage_path, name, prompt, fav, taken_at, sha256",
+          "id, user_id, storage_path, thumb_path, name, prompt, fav, taken_at, sha256",
         )
         .order("taken_at", { ascending: false })
         .order("id", { ascending: false })
-        .range(from, from + ARCHIVE_PAGE_SIZE - 1);
+        .range(from, from + pageSize - 1);
       if (generation !== loadGenerationRef.current) return;
       if (error) {
         setError(error.message);
@@ -392,15 +435,18 @@ export default function Archive({
       });
       hashesRef.current = new Set(loadedHashes);
 
-      // Sign this page's files. Signing one bounded page at a time keeps the
-      // request small and lets the first page render before later pages arrive.
+      // Sign this page's files — both the full image and its thumbnail (where
+      // one exists). Signing one bounded page at a time keeps the request small
+      // and lets the first page render before later pages arrive.
       const urlByPath: Record<string, string> = {};
+      const paths: string[] = [];
+      rows.forEach((r) => {
+        paths.push(r.storage_path);
+        if (r.thumb_path) paths.push(r.thumb_path);
+      });
       const { data: signed } = await supabase.storage
         .from("images")
-        .createSignedUrls(
-          rows.map((r) => r.storage_path),
-          SIGNED_URL_TTL,
-        );
+        .createSignedUrls(paths, SIGNED_URL_TTL);
       if (generation !== loadGenerationRef.current) return;
       signed?.forEach((s) => {
         if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
@@ -408,14 +454,17 @@ export default function Archive({
 
       rows.forEach((r) => {
         const p = profById[r.user_id];
+        const url = urlByPath[r.storage_path] ?? "";
         loadedItems.push({
           id: r.id,
           ts: Date.parse(r.taken_at),
           prompt: r.prompt,
           fav: r.fav,
           name: r.name,
-          url: urlByPath[r.storage_path] ?? "",
+          url,
+          thumbUrl: (r.thumb_path && urlByPath[r.thumb_path]) || url,
           storagePath: r.storage_path,
+          thumbPath: r.thumb_path,
           owned: r.user_id === userId,
           uploaderId: r.user_id,
           uploader: p?.display_name || p?.email || "Unknown",
@@ -441,7 +490,7 @@ export default function Archive({
       }
 
       firstPage = false;
-      if (rows.length < ARCHIVE_PAGE_SIZE) break;
+      if (rows.length < pageSize) break;
       from += rows.length;
     }
 
@@ -471,6 +520,7 @@ export default function Archive({
         id: string;
         url: string;
         path: string;
+        thumbPath: string;
         hash: string | null;
       }[] = [];
       for (const f of files) {
@@ -487,7 +537,14 @@ export default function Archive({
         const url = URL.createObjectURL(f);
         pendingUrlsRef.current.push(url);
         const ext = (f.name.split(".").pop() || "png").toLowerCase();
-        jobs.push({ file: f, id, url, path: `${userId}/${id}.${ext}`, hash });
+        jobs.push({
+          file: f,
+          id,
+          url,
+          path: `${userId}/${id}.${ext}`,
+          thumbPath: `${userId}/${id}.thumb.webp`,
+          hash,
+        });
       }
 
       if (dupes) {
@@ -507,7 +564,9 @@ export default function Archive({
         fav: false,
         name: j.file.name,
         url: j.url,
+        thumbUrl: j.url,
         storagePath: j.path,
+        thumbPath: null,
         owned: true,
         uploaderId: userId,
         uploader: "You",
@@ -537,17 +596,34 @@ export default function Archive({
             });
           if (up.error) throw up.error;
 
+          // Best-effort grid thumbnail: the tile falls back to the full image
+          // if generation or upload fails, so never let it block the save.
+          let thumbPath: string | null = null;
+          const thumb = await makeThumbnail(j.file);
+          if (thumb) {
+            const tup = await supabase.storage
+              .from("images")
+              .upload(j.thumbPath, thumb, {
+                contentType: "image/webp",
+                upsert: true,
+              });
+            if (!tup.error) thumbPath = j.thumbPath;
+          }
+
           const ins = await supabase.from("images").insert({
             id: j.id,
             storage_path: j.path,
+            thumb_path: thumbPath,
             name: j.file.name,
             prompt: prompt || "",
             sha256: j.hash,
             taken_at: new Date(j.file.lastModified || Date.now()).toISOString(),
           });
           if (ins.error) {
-            // Roll back the orphaned upload if the row insert failed.
-            await supabase.storage.from("images").remove([j.path]);
+            // Roll back the orphaned upload(s) if the row insert failed.
+            await supabase.storage
+              .from("images")
+              .remove(thumbPath ? [j.path, thumbPath] : [j.path]);
             // 23505 = unique violation: a duplicate slipped through a race.
             if ((ins.error as { code?: string }).code === "23505") {
               setItems((prev) => prev.filter((it) => it.id !== j.id));
@@ -609,7 +685,11 @@ export default function Archive({
     async (id: string): Promise<boolean> => {
       const it = items.find((i) => i.id === id);
       if (it) {
-        await supabase.storage.from("images").remove([it.storagePath]);
+        await supabase.storage
+          .from("images")
+          .remove(
+            it.thumbPath ? [it.storagePath, it.thumbPath] : [it.storagePath],
+          );
       }
       const { error } = await supabase.from("images").delete().eq("id", id);
       if (error) {
@@ -860,7 +940,7 @@ export default function Archive({
         });
       gmap.get(key)!.images.push({
         id: it.id,
-        url: it.url,
+        url: it.thumbUrl, // grid tiles load the lightweight thumbnail
         fav: it.fav,
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
