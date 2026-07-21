@@ -37,6 +37,12 @@ const MONO = "var(--font-mono), monospace";
 
 /** How long signed image URLs stay valid (seconds). */
 const SIGNED_URL_TTL = 60 * 60 * 6;
+/**
+ * PostgREST caps a single response at 1,000 rows, so a plain `select()` silently
+ * drops everything past the newest 1,000. Page through with `.range()` to load
+ * the whole archive.
+ */
+const ARCHIVE_PAGE_SIZE = 1000;
 
 /* ---------- Types ---------- */
 type Item = {
@@ -328,79 +334,119 @@ export default function Archive({
   const pendingUrlsRef = useRef<string[]>([]);
   // Content hashes already in this account (for duplicate detection).
   const hashesRef = useRef<Set<string>>(new Set());
+  // A newer refresh supersedes any in-flight paged archive load.
+  const loadGenerationRef = useRef(0);
 
   /* ---------- Supabase data layer ---------- */
   const loadAll = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("images")
-      .select("id, user_id, storage_path, name, prompt, fav, taken_at, sha256")
-      .order("taken_at", { ascending: false });
-    if (error) {
-      setError(error.message);
-      setReady(true);
-      return;
-    }
-    const rows = (data ?? []) as ImageRow[];
-    // Only hash our own images for duplicate detection (dedup is per-user).
-    hashesRef.current = new Set(
-      rows
-        .filter((r) => r.user_id === userId)
-        .map((r) => r.sha256)
-        .filter((h): h is string => !!h),
-    );
+    const generation = ++loadGenerationRef.current;
 
     // Uploader identities (name / avatar) for attribution.
     const { data: profs } = await supabase
       .from("profiles")
       .select("id, display_name, email, avatar_url");
+    if (generation !== loadGenerationRef.current) return;
     const profById: Record<string, ProfileRow> = {};
     (profs as ProfileRow[] | null)?.forEach((p) => {
       profById[p.id] = p;
     });
 
-    // Resolve a signed URL for each stored file.
-    const urlByPath: Record<string, string> = {};
-    if (rows.length) {
+    // Page through every row: PostgREST returns at most ARCHIVE_PAGE_SIZE rows
+    // per request, so a single select() would silently drop the oldest images.
+    // The `id` tiebreaker keeps paging stable when many rows share a taken_at.
+    const loadedItems: Item[] = [];
+    const loadedHashes = new Set<string>();
+    let from = 0;
+    let firstPage = true;
+
+    for (;;) {
+      const { data, error } = await supabase
+        .from("images")
+        .select(
+          "id, user_id, storage_path, name, prompt, fav, taken_at, sha256",
+        )
+        .order("taken_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(from, from + ARCHIVE_PAGE_SIZE - 1);
+      if (generation !== loadGenerationRef.current) return;
+      if (error) {
+        setError(error.message);
+        setReady(true);
+        return;
+      }
+
+      const rows = (data ?? []) as ImageRow[];
+      if (!rows.length) break;
+
+      // Only hash our own images for duplicate detection (dedup is per-user).
+      rows.forEach((r) => {
+        if (r.user_id === userId && r.sha256) loadedHashes.add(r.sha256);
+      });
+      hashesRef.current = new Set(loadedHashes);
+
+      // Sign this page's files. Signing one bounded page at a time keeps the
+      // request small and lets the first page render before later pages arrive.
+      const urlByPath: Record<string, string> = {};
       const { data: signed } = await supabase.storage
         .from("images")
         .createSignedUrls(
           rows.map((r) => r.storage_path),
           SIGNED_URL_TTL,
         );
+      if (generation !== loadGenerationRef.current) return;
       signed?.forEach((s) => {
         if (s.path && s.signedUrl) urlByPath[s.path] = s.signedUrl;
       });
+
+      rows.forEach((r) => {
+        const p = profById[r.user_id];
+        loadedItems.push({
+          id: r.id,
+          ts: Date.parse(r.taken_at),
+          prompt: r.prompt,
+          fav: r.fav,
+          name: r.name,
+          url: urlByPath[r.storage_path] ?? "",
+          storagePath: r.storage_path,
+          owned: r.user_id === userId,
+          uploaderId: r.user_id,
+          uploader: p?.display_name || p?.email || "Unknown",
+          uploaderAvatar: p?.avatar_url ?? null,
+        });
+      });
+
+      // Render what we have so far, keeping any still-uploading tiles.
+      const loadedIds = new Set(loadedItems.map((it) => it.id));
+      setItems((prev) => {
+        const pending = prev.filter(
+          (it) => it.pending && !loadedIds.has(it.id),
+        );
+        return [...pending, ...loadedItems].sort((a, b) => b.ts - a.ts);
+      });
+      setReady(true);
+
+      if (firstPage && loadedItems.length) {
+        const d = new Date(loadedItems[0].ts);
+        const yk = "y" + d.getFullYear();
+        const mk = "m" + d.getFullYear() + "-" + d.getMonth();
+        setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
+      }
+
+      firstPage = false;
+      if (rows.length < ARCHIVE_PAGE_SIZE) break;
+      from += rows.length;
     }
 
-    const next: Item[] = rows.map((r) => {
-      const p = profById[r.user_id];
-      return {
-        id: r.id,
-        ts: Date.parse(r.taken_at),
-        prompt: r.prompt,
-        fav: r.fav,
-        name: r.name,
-        url: urlByPath[r.storage_path] ?? "",
-        storagePath: r.storage_path,
-        owned: r.user_id === userId,
-        uploaderId: r.user_id,
-        uploader: p?.display_name || p?.email || "Unknown",
-        uploaderAvatar: p?.avatar_url ?? null,
-      };
-    });
-    next.sort((a, b) => b.ts - a.ts);
-    setItems(next);
-    setReady(true);
-    // Every item now has a real signed URL; release the local previews.
+    if (generation !== loadGenerationRef.current) return;
+    // The archive is now empty of real rows — clear everything but pending tiles.
+    if (firstPage) {
+      setItems((prev) => prev.filter((it) => it.pending));
+      setReady(true);
+    }
+    // Every saved item now has a real signed URL; release the local previews.
     if (pendingUrlsRef.current.length) {
       pendingUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       pendingUrlsRef.current = [];
-    }
-    if (next.length) {
-      const d = new Date(next[0].ts);
-      const yk = "y" + d.getFullYear();
-      const mk = "m" + d.getFullYear() + "-" + d.getMonth();
-      setExpanded((prev) => ({ ...prev, [yk]: true, [mk]: true }));
     }
   }, [supabase, userId]);
 
