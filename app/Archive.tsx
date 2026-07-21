@@ -319,6 +319,12 @@ export default function Archive({
   const [addModal, setAddModal] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // Multi-select: pick several tiles to download or delete in one go.
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkConfirmDelete, setBulkConfirmDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkDownloading, setBulkDownloading] = useState(false);
 
   // One Supabase client for the component's lifetime.
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
@@ -730,6 +736,7 @@ export default function Archive({
           name: string;
           promptShort: string;
           pending: boolean;
+          owned: boolean;
           uploader: string;
           uploaderAvatar: string | null;
           showAvatar: boolean;
@@ -755,6 +762,7 @@ export default function Archive({
         name: it.name,
         promptShort: characterCaption(it.prompt || "").slice(0, 90) || it.name,
         pending: !!it.pending,
+        owned: it.owned,
         uploader: it.uploader,
         uploaderAvatar: it.uploaderAvatar,
         showAvatar: multiUploader && !it.pending,
@@ -921,12 +929,11 @@ export default function Archive({
     const it = items.find((i) => i.id === lightboxId);
     if (it) updateItem(it.id, { fav: !it.fav });
   };
-  const lbDownload = async () => {
-    const it = items.find((i) => i.id === lightboxId);
-    if (!it || !it.url) return;
+  // Force a real file download for one item. Signed URLs are cross-origin, so
+  // we fetch to a blob to keep the original filename instead of navigating.
+  const downloadOne = useCallback(async (it: Item) => {
+    if (!it.url) return;
     try {
-      // Signed URLs are cross-origin, so fetch to a blob to force a real
-      // download with the original filename.
       const res = await fetch(it.url);
       const blob = await res.blob();
       const obj = URL.createObjectURL(blob);
@@ -938,6 +945,10 @@ export default function Archive({
     } catch {
       window.open(it.url, "_blank");
     }
+  }, []);
+  const lbDownload = () => {
+    const it = items.find((i) => i.id === lightboxId);
+    if (it) downloadOne(it);
   };
   const lbConfirmDelete = async () => {
     if (!lightboxId) return;
@@ -950,6 +961,72 @@ export default function Archive({
       setConfirmDelete(false);
     }
   };
+
+  /* ---------- Multi-select handlers ---------- */
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const exitSelectMode = useCallback(() => {
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setBulkConfirmDelete(false);
+    setBulkDeleting(false);
+  }, []);
+
+  // Select every tile currently visible under the active filters/date scope.
+  const selectAllVisible = useCallback(() => {
+    const visible = filterItems(items, search, favOnly, scope);
+    setSelectedIds(new Set(visible.map((i) => i.id)));
+  }, [items, search, favOnly, scope]);
+
+  const bulkDownload = useCallback(async () => {
+    const chosen = items.filter((i) => selectedIds.has(i.id) && i.url);
+    if (!chosen.length) return;
+    setBulkDownloading(true);
+    for (const it of chosen) {
+      await downloadOne(it);
+      // Small gap so the browser registers each download separately.
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    setBulkDownloading(false);
+  }, [items, selectedIds, downloadOne]);
+
+  // Deletes only the selected images the current user owns.
+  const bulkDelete = useCallback(async () => {
+    const owned = items.filter((i) => selectedIds.has(i.id) && i.owned);
+    if (!owned.length) return;
+    setBulkDeleting(true);
+    const paths = owned.map((i) => i.storagePath);
+    const ids = owned.map((i) => i.id);
+    await supabase.storage.from("images").remove(paths);
+    const { error } = await supabase.from("images").delete().in("id", ids);
+    if (error) {
+      setError(error.message);
+      setBulkDeleting(false);
+      setBulkConfirmDelete(false);
+      loadAll();
+      return;
+    }
+    const removed = new Set(ids);
+    setItems((prev) => prev.filter((i) => !removed.has(i.id)));
+    exitSelectMode();
+  }, [items, selectedIds, supabase, loadAll, exitSelectMode]);
+
+  // Esc leaves selection mode (when the lightbox isn't the thing being closed).
+  useEffect(() => {
+    if (!selectMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !lightboxId) exitSelectMode();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectMode, lightboxId, exitSelectMode]);
 
   /* ---------- Styles ---------- */
   const S = {
@@ -970,6 +1047,12 @@ export default function Archive({
       WebkitBackdropFilter: "blur(14px) saturate(125%)",
     } as CSSProperties,
   };
+
+  const selectedCount = selectedIds.size;
+  const selectedOwnedCount = items.reduce(
+    (n, i) => n + (selectedIds.has(i.id) && i.owned ? 1 : 0),
+    0,
+  );
 
   return (
     <div style={S.root}>
@@ -1357,6 +1440,26 @@ export default function Archive({
               {error}
             </div>
           )}
+          {items.length > 0 && (
+            <button
+              className="nai-btn"
+              onClick={() =>
+                selectMode ? exitSelectMode() : setSelectMode(true)
+              }
+              style={{
+                background: selectMode ? "#1e1a33" : "#181824",
+                border: "1px solid " + (selectMode ? "#3a3560" : "#26263a"),
+                color: selectMode ? "#b3a1ff" : "#cfcbe4",
+                borderRadius: 9,
+                padding: "10px 16px",
+                fontSize: 13.5,
+                fontFamily: SANS,
+                cursor: "pointer",
+              }}
+            >
+              {selectMode ? "Done" : "Select"}
+            </button>
+          )}
           <button
             className="nai-add"
             onClick={() => setAddModal(true)}
@@ -1474,18 +1577,30 @@ export default function Archive({
                   gap: 14,
                 }}
               >
-                {grp.images.map((img) => (
+                {grp.images.map((img) => {
+                  const selected = selectMode && selectedIds.has(img.id);
+                  return (
                   <figure
                     key={img.id}
                     className={img.pending ? undefined : "nai-fig"}
-                    onClick={img.pending ? undefined : img.onOpen}
+                    onClick={
+                      img.pending
+                        ? undefined
+                        : selectMode
+                          ? () => toggleSelect(img.id)
+                          : img.onOpen
+                    }
                     style={{
                       margin: 0,
                       position: "relative",
                       borderRadius: 12,
                       overflow: "hidden",
                       background: "#16161f",
-                      border: "1px solid #1f1f2e",
+                      border:
+                        "1px solid " + (selected ? "#6c5ce7" : "#1f1f2e"),
+                      boxShadow: selected
+                        ? "0 0 0 2px rgba(108,92,231,.55)"
+                        : undefined,
                       cursor: img.pending ? "default" : "pointer",
                       aspectRatio: "3 / 4",
                     }}
@@ -1518,7 +1633,34 @@ export default function Archive({
                         <span className="nai-spinner" aria-label="Uploading" />
                       </div>
                     )}
-                    {img.showAvatar && (
+                    {selectMode && !img.pending && (
+                      <div
+                        style={{
+                          position: "absolute",
+                          top: 8,
+                          left: 8,
+                          width: 24,
+                          height: 24,
+                          borderRadius: "50%",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: 14,
+                          lineHeight: 1,
+                          color: "#fff",
+                          background: selected
+                            ? "#6c5ce7"
+                            : "rgba(13,13,21,.6)",
+                          border:
+                            "1.5px solid " +
+                            (selected ? "#6c5ce7" : "rgba(255,255,255,.6)"),
+                          boxShadow: "0 1px 4px rgba(0,0,0,.5)",
+                        }}
+                      >
+                        {selected ? "✓" : ""}
+                      </div>
+                    )}
+                    {img.showAvatar && !selectMode && (
                       <div
                         title={"Uploaded by " + img.uploader}
                         style={{
@@ -1570,12 +1712,237 @@ export default function Archive({
                       </figcaption>
                     )}
                   </figure>
-                ))}
+                  );
+                })}
               </div>
             </section>
           ))}
         </div>
       </main>
+
+      {/* Selection action bar */}
+      {selectMode && (
+        <div
+          style={{
+            position: "fixed",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            display: "flex",
+            justifyContent: "center",
+            padding: "0 24px 24px",
+            zIndex: 66,
+            pointerEvents: "none",
+          }}
+        >
+          <div
+            style={{
+              pointerEvents: "auto",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              justifyContent: "center",
+              maxWidth: "100%",
+              background: "rgba(17, 17, 25, 0.92)",
+              border: "1px solid #26263a",
+              borderRadius: 14,
+              padding: "12px 16px",
+              boxShadow: "0 14px 40px rgba(0,0,0,.5)",
+              backdropFilter: "blur(14px) saturate(125%)",
+              WebkitBackdropFilter: "blur(14px) saturate(125%)",
+              animation: "fadeUp .2s ease both",
+            }}
+          >
+            {bulkConfirmDelete ? (
+              <>
+                <span
+                  style={{
+                    fontSize: 13,
+                    color: "#e6b7c2",
+                    fontFamily: SANS,
+                  }}
+                >
+                  Delete {selectedOwnedCount} image
+                  {selectedOwnedCount === 1 ? "" : "s"} permanently?
+                </span>
+                <button
+                  className="nai-btn"
+                  onClick={() => setBulkConfirmDelete(false)}
+                  disabled={bulkDeleting}
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #26263a",
+                    color: "#cfcbe4",
+                    borderRadius: 8,
+                    padding: "8px 14px",
+                    fontSize: 13,
+                    fontFamily: SANS,
+                    cursor: bulkDeleting ? "default" : "pointer",
+                    opacity: bulkDeleting ? 0.6 : 1,
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={bulkDelete}
+                  disabled={bulkDeleting}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    background: "#7a2438",
+                    border: "1px solid #7a2438",
+                    color: "#fff",
+                    borderRadius: 8,
+                    padding: "8px 16px",
+                    fontSize: 13,
+                    fontWeight: 500,
+                    fontFamily: SANS,
+                    cursor: bulkDeleting ? "default" : "pointer",
+                  }}
+                >
+                  {bulkDeleting ? (
+                    <>
+                      <span className="nai-spinner-sm" /> Deleting…
+                    </>
+                  ) : (
+                    "Delete"
+                  )}
+                </button>
+              </>
+            ) : (
+              <>
+                <span
+                  style={{
+                    fontSize: 13,
+                    color: "#e9e7f2",
+                    fontFamily: SANS,
+                    minWidth: 78,
+                  }}
+                >
+                  {selectedCount} selected
+                </span>
+                <button
+                  className="nai-btn"
+                  onClick={selectAllVisible}
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #26263a",
+                    color: "#cfcbe4",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 12.5,
+                    fontFamily: SANS,
+                    cursor: "pointer",
+                  }}
+                >
+                  Select all
+                </button>
+                <button
+                  className="nai-btn"
+                  onClick={() => setSelectedIds(new Set())}
+                  disabled={selectedCount === 0}
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #26263a",
+                    color: selectedCount === 0 ? "#5d5a75" : "#cfcbe4",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 12.5,
+                    fontFamily: SANS,
+                    cursor: selectedCount === 0 ? "default" : "pointer",
+                  }}
+                >
+                  Clear
+                </button>
+                <div
+                  style={{
+                    width: 1,
+                    height: 22,
+                    background: "#26263a",
+                    margin: "0 2px",
+                  }}
+                />
+                <button
+                  onClick={bulkDownload}
+                  disabled={selectedCount === 0 || bulkDownloading}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    background:
+                      selectedCount === 0 ? "#181824" : "#6c5ce7",
+                    border:
+                      "1px solid " +
+                      (selectedCount === 0 ? "#26263a" : "#6c5ce7"),
+                    color: selectedCount === 0 ? "#5d5a75" : "#fff",
+                    borderRadius: 8,
+                    padding: "8px 16px",
+                    fontSize: 13,
+                    fontWeight: 500,
+                    fontFamily: SANS,
+                    cursor:
+                      selectedCount === 0 || bulkDownloading
+                        ? "default"
+                        : "pointer",
+                  }}
+                >
+                  {bulkDownloading ? (
+                    <>
+                      <span className="nai-spinner-sm" /> Downloading…
+                    </>
+                  ) : (
+                    "Download"
+                  )}
+                </button>
+                <button
+                  className="nai-del"
+                  onClick={() => setBulkConfirmDelete(true)}
+                  disabled={selectedOwnedCount === 0}
+                  title={
+                    selectedOwnedCount === 0
+                      ? "You can only delete images you uploaded"
+                      : undefined
+                  }
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #3a2030",
+                    color: selectedOwnedCount === 0 ? "#5d5a75" : "#e07a8b",
+                    borderRadius: 8,
+                    padding: "8px 16px",
+                    fontSize: 13,
+                    fontFamily: SANS,
+                    cursor:
+                      selectedOwnedCount === 0 ? "default" : "pointer",
+                  }}
+                >
+                  {selectedOwnedCount > 0 &&
+                  selectedOwnedCount !== selectedCount
+                    ? `Delete (${selectedOwnedCount})`
+                    : "Delete"}
+                </button>
+                <button
+                  className="nai-btn"
+                  onClick={exitSelectMode}
+                  style={{
+                    background: "#181824",
+                    border: "1px solid #26263a",
+                    color: "#8b88a0",
+                    borderRadius: 8,
+                    padding: "8px 12px",
+                    fontSize: 12.5,
+                    fontFamily: SANS,
+                    cursor: "pointer",
+                  }}
+                >
+                  Cancel
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Add images modal */}
       {addModal && (
